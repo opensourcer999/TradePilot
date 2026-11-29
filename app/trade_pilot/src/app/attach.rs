@@ -151,6 +151,10 @@ impl App {
     /// "Stop / target": opens the window for the open trade at `index`.
     pub(super) fn request_exits(&mut self, index: usize) {
         let Some(trade) = self.trades_stored.get(index).filter(|t| t.is_open()) else { return };
+        if self.position_gone(trade) {
+            self.block_exits("TWS reports no position left for it - use Mark Closed");
+            return;
+        }
         if editable_exits(trade) == (false, false) {
             self.block_exits(locked_note(false));
             return;
@@ -256,6 +260,10 @@ impl App {
         let Some(mut pending) = self.exits_pending.take() else { return };
         let Some((index, trade)) = self.open_trade_of(pending.index, &pending.key) else { return };
         pending.index = index;
+        if self.position_gone(&trade) {
+            self.block_exits("TWS reports no position left for it - use Mark Closed");
+            return;
+        }
         let (stop_editable, target_editable) = editable_exits(&trade);
         // A typed value without its unit is never guessed: 300 can be a price or 300%.
         let unit_missing =

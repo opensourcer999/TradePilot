@@ -551,6 +551,29 @@ fn ignored_accounts_from_settings_are_left_out_of_the_dropdown() {
 }
 
 #[test]
+fn an_ignored_account_number_matches_exactly_not_as_a_substring_of_another() {
+    let (mut app, _commands) = connected_app();
+    app.link.trading_live = true;
+    // "U111" must not also swallow "U1112222" just because it is a substring of it.
+    app.settings.settings_ignore_accounts = "U111".to_string();
+    app.apply_managed_accounts(accounts(&["U111", "U1112222"]));
+    assert_eq!(app.session.managed_accounts, ["U1112222"], "only the exact match is left out");
+}
+
+#[test]
+fn every_account_tws_ever_names_is_kept_for_the_checkbox_list_without_marking_settings_unsaved() {
+    let (mut app, _commands) = connected_app();
+    app.link.trading_live = true;
+    assert_eq!(app.settings.known_accounts, Vec::<String>::new());
+    app.apply_managed_accounts(accounts(&["U1111111", "U2222222"]));
+    assert_eq!(app.settings.known_accounts, ["U1111111", "U2222222"]);
+    assert!(!app.settings_dirty(), "learning accounts from TWS is not an edit the person needs to save");
+    // Seen again (a later reconnect) or under another account: the list only grows, never drops or duplicates.
+    app.apply_managed_accounts(accounts(&["U1111111", "U3333333"]));
+    assert_eq!(app.settings.known_accounts, ["U1111111", "U2222222", "U3333333"]);
+}
+
+#[test]
 fn after_the_quick_attempts_a_silent_subscription_is_asked_for_again_every_ten_seconds_until_it_answers() {
     let (mut app, commands) = connected_app();
     app.request_live_data_once();

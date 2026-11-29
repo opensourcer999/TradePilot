@@ -11,6 +11,12 @@ pub fn set_german(german: bool) {
     GERMAN.store(german, Ordering::Relaxed);
 }
 
+/// Whether the language that was set is German: also how a time of day is shown (24h, not AM/PM).
+#[must_use]
+pub fn german() -> bool {
+    GERMAN.load(Ordering::Relaxed)
+}
+
 /// The `strftime` pattern of a date in the language that is set.
 #[must_use]
 pub fn date_pattern() -> &'static str {

@@ -120,11 +120,12 @@ impl App {
         });
     }
 
-    /// Row 2 of the dashboard: today's trades - title, count, All / Open / Closed, then the list.
+    /// Row 2 of the dashboard: today's trades, plus any older trade still open (or just closed this session) - title, count,
+    /// All / Open / Closed, then the list.
     fn dashboard_trades_card(&mut self, ui: &mut egui::Ui) {
         framed_card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(self.tr("Trades today", "Heutige Trades")).size(16.0).strong().color(text_primary()));
+                ui.label(RichText::new(self.tr("Your Trades", "Deine Trades")).size(16.0).strong().color(text_primary()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Each choice says how many trades it shows, so a click visibly changes something even when two choices
                     // show the same trades.
@@ -176,6 +177,7 @@ impl App {
                     self.tr("Order Ref", "Order-Ref"),
                     self.tr("Strikes", "Strikes"),
                     self.tr("Expiry", "Verfall"),
+                    "DTE",
                     self.tr("Qty", "Menge"),
                     self.tr("Open", "Einstieg"),
                     self.tr("Stop", "Stop"),
@@ -217,7 +219,7 @@ impl App {
                     let kind = match (e.sec_type.as_str(), e.right.as_str()) {
                         ("OPT", "P") => "Put".to_string(),
                         ("OPT", "C") => "Call".to_string(),
-                        ("BAG", _) => self.tr("Combo (BAG)", "Kombi (BAG)").to_string(),
+                        ("BAG", _) => "Combo (BAG)".to_string(),
                         (other, _) => other.to_string(),
                     };
                     let strike = if e.sec_type == "OPT" { format!("{:.0}", e.strike) } else { "-".to_string() };

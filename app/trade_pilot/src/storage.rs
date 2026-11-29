@@ -620,6 +620,10 @@ pub struct PersistedSettings {
     pub market_close_hour: String,
     pub market_close_minute: String,
     pub settings_ignore_accounts: String,
+    /// Every account TWS has ever reported for this login, in the order first seen: for the checkbox list of
+    /// Settings > Accounts, so the person can tick the ones to ignore without having to type them.
+    #[serde(default)]
+    pub known_accounts: Vec<String>,
     pub settings_cleanup_interval: String,
     pub settings_grid_font: String,
     pub notification_email: String,
@@ -652,6 +656,10 @@ pub struct PersistedSettings {
     /// The most new opening orders within one minute; empty or 0 = no limit.
     #[serde(default)]
     pub risk_max_orders_per_minute: String,
+    /// The most contracts one order may open on a live account (1-10); a settings file from before this existed loads 0, clamped
+    /// to 1 wherever it is used.
+    #[serde(default)]
+    pub risk_max_contracts_live: u32,
     // Market Data
     pub market_data_provider: String,
     pub symbol_configs: Vec<SymbolConfig>,
@@ -966,6 +974,7 @@ mod tests {
             market_close_hour: "4".to_string(),
             market_close_minute: "00".to_string(),
             settings_ignore_accounts: "DU000000".to_string(),
+            known_accounts: vec!["DU000000".to_string(), "DU111111".to_string()],
             view_flags: ViewFlags { settings_logging_debug: true, settings_clean_logs: false },
             settings_cleanup_interval: "30".to_string(),
             settings_grid_font: "16".to_string(),
@@ -995,6 +1004,7 @@ mod tests {
             risk_max_contracts_per_symbol: "15".to_string(),
             risk_max_daily_loss: "750".to_string(),
             risk_max_orders_per_minute: "6".to_string(),
+            risk_max_contracts_live: 1,
             market_data_provider: "TWS".to_string(),
             symbol_configs: vec![SymbolConfig {
                 symbol: "SPX".to_string(),

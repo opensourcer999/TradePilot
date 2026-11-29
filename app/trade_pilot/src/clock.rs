@@ -6,7 +6,7 @@
 //! Times are kept in UTC (section 7); New York time is worked out from it where the market's
 //! hours or an expiration date need it.
 
-use chrono::{DateTime, Local, NaiveDateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, Utc};
 use std::time::Instant;
 
 /// The source of the current time.
@@ -82,6 +82,19 @@ impl Clock for ShiftedClock {
     }
 }
 
+/// A wall-clock hour and minute in `from`, converted to the same real moment's wall clock in `to` on `date` (the DST of both
+/// zones, as it is on `date`, is what decides the difference - never a fixed offset). `None` only for the rare hour a
+/// spring-forward skips in `from`. Settings > Market Time uses this to show and take its times in the person's own time
+/// zone (`Local`) while storing New York time, the one every other part of the app reads, unchanged by this.
+#[must_use]
+pub fn convert_wall_clock<F: chrono::TimeZone, T: chrono::TimeZone>(date: NaiveDate, hour: u32, minute: u32, from: &F, to: &T) -> Option<(u32, u32)> {
+    use chrono::Timelike;
+    let naive = date.and_hms_opt(hour, minute, 0)?;
+    let localized = from.from_local_datetime(&naive).earliest()?;
+    let converted = localized.with_timezone(to);
+    Some((converted.hour(), converted.minute()))
+}
+
 /// Whether `period` has passed since `last` (or nothing was done yet); when it has, `last` becomes `now`. For work that runs at most
 /// once every `period`.
 pub fn due(last: &mut Option<Instant>, now: Instant, period: std::time::Duration) -> bool {
@@ -135,6 +148,22 @@ mod tests {
 
     fn ny(text: &str) -> NaiveDateTime {
         NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").unwrap()
+    }
+
+    fn date(text: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn a_wall_clock_hour_converts_between_zones_by_the_dst_of_each_on_that_date() {
+        // Berlin is UTC+1 in November (standard time), New York UTC-5: 6 hours ahead of New York then.
+        assert_eq!(convert_wall_clock(date("2026-11-13"), 16, 0, &chrono_tz::America::New_York, &chrono_tz::Europe::Berlin), Some((22, 0)));
+        // In July both are in summer time: Berlin UTC+2, New York UTC-4, so still 6 hours ahead.
+        assert_eq!(convert_wall_clock(date("2026-07-01"), 9, 30, &chrono_tz::America::New_York, &chrono_tz::Europe::Berlin), Some((15, 30)));
+        // A date where only New York has sprung forward yet (the 2nd Sunday of March, three weeks before Europe's last
+        // Sunday of March): New York EDT (UTC-4), Berlin still CET (UTC+1) - a 5-hour gap, not the usual 6.
+        assert_eq!(convert_wall_clock(date("2026-03-15"), 16, 0, &chrono_tz::America::New_York, &chrono_tz::Europe::Berlin), Some((21, 0)));
+        assert_eq!(convert_wall_clock(date("2026-11-13"), 22, 0, &chrono_tz::Europe::Berlin, &chrono_tz::America::New_York), Some((16, 0)), "round-trips back");
     }
 
     #[test]

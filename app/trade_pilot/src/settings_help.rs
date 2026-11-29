@@ -71,20 +71,20 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Convert 0 DTE Stops to Short",
         de: "0-DTE-Stops in Short umwandeln",
-        text_en: "On the day a trade expires, from this New York time on, its stop buys back only the shorts and no longer sells the longs. Late in the last day a long that is out of the money is worth next to nothing, and a combo order that has to sell it fills worse or not at all; buying back the short alone is the quicker, surer exit. The stop keeps its price. Credit trades with a stop of their own only.",
-        text_de: "Am Verfallstag kauft der Stop eines Trades ab dieser Uhrzeit (New Yorker Zeit) nur noch die Shorts zurück und verkauft die Longs nicht mehr mit. Kurz vor dem Verfall ist ein Long aus dem Geld kaum noch etwas wert, und eine Kombi-Order, die ihn mitverkaufen muss, wird schlechter oder gar nicht ausgeführt. Nur den Short zurückzukaufen ist dann der schnellere und sicherere Ausstieg. Der Stop-Preis bleibt gleich. Gilt nur für Credit-Trades mit eigenem Stop.",
+        text_en: "On the day a trade expires, from this time on, its stop buys back only the shorts and no longer sells the longs. Late in the last day a long that is out of the money is worth next to nothing, and a combo order that has to sell it fills worse or not at all; buying back the short alone is the quicker, surer exit. The stop keeps its price. Credit trades with a stop of their own only. Shown and typed in this computer's own time; TradePilot converts it to New York time, the one the stop itself goes by.",
+        text_de: "Am Verfallstag kauft der Stop eines Trades ab dieser Uhrzeit nur noch die Shorts zurück und verkauft die Longs nicht mehr mit. Kurz vor dem Verfall ist ein Long aus dem Geld kaum noch etwas wert, und eine Kombi-Order, die ihn mitverkaufen muss, wird schlechter oder gar nicht ausgeführt. Nur den Short zurückzukaufen ist dann der schnellere und sicherere Ausstieg. Der Stop-Preis bleibt gleich. Gilt nur für Credit-Trades mit eigenem Stop. Angezeigt und eingegeben wird die Zeit dieses Computers; TradePilot rechnet sie in New Yorker Zeit um, nach der sich der Stop selbst richtet.",
     },
     HelpEntry {
         en: "Market Close",
         de: "Marktschluss",
-        text_en: "The time the market closes, New York time (normally 4:00 PM). Templates written for another close (an exchange that closes at another time, say) have their exit times shifted by the difference when they are imported. The trading session itself follows the exchange calendar, early closes included.",
-        text_de: "Die Uhrzeit des Handelsschlusses in New Yorker Zeit, normalerweise 16:00 Uhr. Wird ein Template importiert, das für eine andere Schlusszeit erstellt wurde, verschiebt TradePilot dessen Exit-Zeiten um den Unterschied. Die Handelszeiten selbst richten sich nach dem Börsenkalender, verkürzte Handelstage eingeschlossen.",
+        text_en: "The time the market closes: normally 4:00 PM New York time, shown and typed here in this computer's own time zone instead (TradePilot converts it to and from New York time, by the date's own daylight saving - the two do not always change on the same day). Templates written for another close (an exchange that closes at another time, say) have their exit times shifted by the difference when they are imported. The trading session itself follows the exchange calendar, early closes included.",
+        text_de: "Die Uhrzeit des Handelsschlusses: normalerweise 16:00 Uhr New Yorker Zeit, hier aber in der Zeitzone dieses Computers angezeigt und eingegeben (TradePilot rechnet sie in New Yorker Zeit um und zurück, nach der Sommerzeit des jeweiligen Datums - beide wechseln nicht immer am selben Tag). Wird ein Template importiert, das für eine andere Schlusszeit erstellt wurde, verschiebt TradePilot dessen Exit-Zeiten um den Unterschied. Die Handelszeiten selbst richten sich nach dem Börsenkalender, verkürzte Handelstage eingeschlossen.",
     },
     HelpEntry {
-        en: "Account numbers to ignore",
-        de: "Zu ignorierende Kontonummern",
-        text_en: "Accounts of your login that TradePilot is not to offer or use, separated by commas: a family member's account, an IRA you do not trade options in. They are left out of the account list of Instant Order and of the schedules.",
-        text_de: "Konten deines Logins, die TradePilot weder anzeigen noch verwenden soll, durch Kommas getrennt, zum Beispiel das Konto eines Familienmitglieds oder ein Altersvorsorgekonto ohne Optionshandel. Sie erscheinen dann nicht in der Kontoauswahl der Sofortorder und der Zeitpläne.",
+        en: "Accounts to use",
+        de: "Zu verwendende Konten",
+        text_en: "Every account TWS has ever reported for this login, ticked by default. Untick one to leave it out everywhere - a family member's account, an IRA you do not trade options in: it is then no longer offered or used, in the account list of Instant Order and of the schedules alike. The list fills in as TWS reports accounts; connect once to see one not here yet.",
+        text_de: "Jedes Konto, das die TWS je für dieses Login gemeldet hat, standardmäßig angehakt. Ein abgehaktes Konto wird überall weggelassen - etwa das Konto eines Familienmitglieds oder ein Altersvorsorgekonto ohne Optionshandel: es erscheint dann weder in der Kontoauswahl der Sofortorder noch der Zeitpläne. Die Liste füllt sich, sobald die TWS Konten meldet; einmal verbinden, um ein noch fehlendes Konto zu sehen.",
     },
     HelpEntry {
         en: "Logging Level",
@@ -259,8 +259,8 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Amount",
         de: "Betrag",
-        text_en: "Templates can size a trade as a percent of the net liquidity of the account (PctOfNetLiq). With an amount here that amount is used instead of what TWS reports: to size trades for only a part of a bigger account, or to keep the size steady while the account value moves.",
-        text_de: "Templates können die Positionsgröße als Prozentsatz der Net Liquidity des Kontos festlegen (PctOfNetLiq). Steht hier ein Betrag, rechnet TradePilot mit diesem statt mit dem von der TWS gemeldeten Wert. Das ist nützlich, wenn du nur mit einem Teil eines größeren Kontos handeln oder die Positionsgröße unabhängig von Schwankungen des Kontowerts halten möchtest.",
+        text_en: "A schedule can size its trade as a percent of the account's value. With an amount here, TradePilot uses that amount for the calculation instead of what TWS reports: to size trades for only a part of a bigger account, or to keep the size steady while the account value moves. 0 or empty: use what TWS reports.",
+        text_de: "Ein Zeitplan kann die Positionsgröße als Prozentsatz des Kontowerts festlegen. Steht hier ein Betrag, rechnet TradePilot für diese Berechnung mit ihm statt mit dem von der TWS gemeldeten Kontowert. Das ist nützlich, wenn du nur mit einem Teil eines größeren Kontos handeln oder die Positionsgröße unabhängig von Schwankungen des Kontowerts halten möchtest. 0 oder leer: den von der TWS gemeldeten Wert verwenden.",
     },
     // Market Data
     HelpEntry {
@@ -401,6 +401,12 @@ pub static HELP: &[HelpEntry] = &[
         de: "Max. neue Orders pro Minute",
         text_en: "At most this many orders that open a position go out within one minute; one more is refused and the log says why. A safeguard against a fault that sends orders in a loop. Changing the price of a working order, stops, targets and close orders do not count. 0 or empty = no limit.",
         text_de: "Höchstens so viele Orders, die eine Position eröffnen, gehen innerhalb einer Minute hinaus; jede weitere wird abgelehnt, und das Log nennt den Grund. Das schützt vor einem Fehler, der Orders in einer Schleife sendet. Preisänderungen einer laufenden Order, Stops, Ziele und Schließorders zählen nicht mit. 0 oder leer bedeutet: keine Grenze.",
+    },
+    HelpEntry {
+        en: "Max. contracts per order (live account)",
+        de: "Max. Kontrakte je Order (Live-Konto)",
+        text_en: "The hard cap for one order on a live account, 1 to 10; it is checked below the limit above and can never raise it. A paper account is not affected by it.",
+        text_de: "Die feste Obergrenze für eine Order auf einem Live-Konto, 1 bis 10; sie gilt zusätzlich zur Grenze oben und kann sie nie anheben. Ein Paper-Konto ist davon nicht betroffen.",
     },
     // Database Backup
     HelpEntry {

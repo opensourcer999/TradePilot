@@ -1187,6 +1187,121 @@ fn a_filled_stop_ends_the_trade_as_stopped_at_the_fill_price() {
     assert!(!app.log_lines.iter().any(|l| l.contains("WARNING")), "the sibling's cancel is expected");
 }
 
+/// A closing fill of `con_id` at `price` under `order_id` (none of this app's own), as TWS still reports it among today's executions.
+fn untracked_closing_execution(exec_id: &str, order_id: i32, con_id: i32, strike: f64, side: &str, price: f64) -> broker::ExecutionRow {
+    broker::ExecutionRow {
+        account: "DU1234567".into(),
+        symbol: "SPX".into(),
+        con_id,
+        time: "20261113 15:45:00".into(),
+        exec_id: exec_id.into(),
+        order_id,
+        order_ref: String::new(),
+        expiry: "20261113".into(),
+        sec_type: "OPT".into(),
+        right: "P".into(),
+        strike,
+        side: side.into(),
+        quantity: 2.0,
+        price,
+    }
+}
+
+#[test]
+fn an_open_trade_with_no_position_left_in_tws_is_closed_at_the_price_of_its_untracked_fills() {
+    let (mut app, _commands) = connected_app();
+    app.trades_stored.push(stored_put_spread());
+    // TWS reports no position at all (every leg gone), closed under order 99 - not one of this trade's own orders: the short
+    // (con id 11) bought back at 1.80, the long (con id 12) sold at 0.20.
+    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.tws_sender.send(TwsEvent::Execution(untracked_closing_execution("x1", 99, 11, 6650.0, "BOT", 1.80))).unwrap();
+    app.tws_sender.send(TwsEvent::Execution(untracked_closing_execution("x2", 99, 12, 6640.0, "SLD", 0.20))).unwrap();
+    app.poll_tws();
+    app.check_closed_positions();
+    let trade = app.trades_stored.first().unwrap();
+    assert_eq!((trade.status.as_str(), trade.price_close.map(|p| p.normalize().to_string()).as_deref()), ("ClosedOther", Some("-1.6")));
+    // (1.00 - 1.60) * 2 * 100 = -120.
+    let record = app.trades_today.first().unwrap();
+    assert_eq!((record.status, record.current_profit), (TradeStatus::ClosedOther, Decimal::from(-120)));
+    assert!(app.log_lines.iter().any(|l| l.contains("no position left in TWS")), "{:?}", app.log_lines);
+    assert!(!app.log_lines.iter().any(|l| l.contains("WARNING")), "a price was found: no warning needed");
+}
+
+#[test]
+fn an_open_trade_with_no_position_left_and_no_matching_fill_stays_open_and_warns_once() {
+    let (mut app, _commands) = connected_app();
+    app.trades_stored.push(stored_put_spread());
+    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.poll_tws();
+    app.check_closed_positions();
+    app.check_closed_positions();
+    let trade = app.trades_stored.first().unwrap();
+    assert!(trade.is_open(), "no price was found among the executions: the trade is left alone, not guessed closed");
+    let warnings = app.log_lines.iter().filter(|l| l.contains("WARNING") && l.contains("no position left")).count();
+    assert_eq!(warnings, 1, "warned once, not again on the second check: {:?}", app.log_lines);
+    assert!(app.log_lines.iter().any(|l| l.contains("Mark Closed")));
+    // A position reported for one of its legs afterwards (the earlier report was stale) clears the warning.
+    let position = broker::Position {
+        account: "DU1234567".into(),
+        contract_id: "11".into(),
+        symbol: "SPX".into(),
+        security_type: "OPT".into(),
+        expiry: "20261113".into(),
+        strike: 6650.0,
+        right: "P".into(),
+        multiplier: Some(100.0),
+        quantity: -2.0,
+        average_cost: None,
+    };
+    app.tws_sender.send(TwsEvent::Position(position)).unwrap();
+    app.poll_tws();
+    app.check_closed_positions();
+    assert!(app.position_gone_warned.is_empty());
+}
+
+/// A trade whose position TWS no longer reports: connected, its position confirmed gone, no fill found for it either (so it is
+/// still "Open" on record, price unknown - see `check_closed_positions`).
+fn trade_with_no_position_left() -> (App, mpsc::Receiver<TwsCommand>) {
+    let (mut app, commands) = connected_app();
+    app.trades_stored.push(stored_put_spread());
+    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.poll_tws();
+    (app, commands)
+}
+
+#[test]
+fn a_close_order_is_refused_once_tws_reports_no_position_left_for_the_trade() {
+    let (mut app, _commands) = trade_with_no_position_left();
+    let error = app.place_close_order(0, None).unwrap_err();
+    assert!(error.contains("no position left"), "{error}");
+}
+
+#[test]
+fn request_close_refuses_an_order_but_mark_closed_still_opens_its_confirmation() {
+    let (mut app, _commands) = trade_with_no_position_left();
+    app.request_close(0, CloseKind::Market);
+    assert!(app.close_pending.is_none(), "no order is offered for a position that is not there");
+    assert!(app.log_lines.iter().any(|l| l.contains("no position left")), "{:?}", app.log_lines);
+    app.request_close(0, CloseKind::Mark);
+    assert!(app.close_pending.is_some(), "Mark Closed sends no order, so it still resolves the trade by hand");
+}
+
+#[test]
+fn attaching_a_stop_or_target_is_refused_once_tws_reports_no_position_left() {
+    let (mut app, _commands) = trade_with_no_position_left();
+    app.request_exits(0);
+    assert!(app.exits_pending.is_none());
+    assert!(app.log_lines.iter().any(|l| l.contains("no position left")), "{:?}", app.log_lines);
+}
+
+#[test]
+fn a_trade_with_no_position_left_does_not_count_towards_the_open_contracts_of_its_symbol() {
+    let (mut app, _commands) = trade_with_no_position_left();
+    app.settings.risk_max_contracts_per_symbol = "1".into();
+    // The stored trade holds 2 contracts; were it still counted, even 1 more of the same symbol would be refused.
+    assert_eq!(app.check_entry_risk("SPX", 1), Ok(()), "{:?}", app.log_lines);
+}
+
 #[test]
 fn an_entry_that_ends_partly_filled_is_recorded_for_the_filled_contracts_with_its_stop() {
     let (mut app, commands) = app_with_a_sent_template_order_of(true, "3");

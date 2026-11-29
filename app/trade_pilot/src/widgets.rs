@@ -457,21 +457,83 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response
 }
 
+/// A slider of the metal design, for a whole number in `range`: the chosen value, then a groove sunk into the metal (as the
+/// slide switch's slot), lit in the accent colour up to it, with a domed steel knob riding at the value. Dragged or clicked
+/// anywhere along the groove.
+pub fn metal_slider(ui: &mut egui::Ui, value: &mut u32, range: std::ops::RangeInclusive<u32>) -> egui::Response {
+    let (min, max) = (*range.start(), *range.end());
+    ui.horizontal(|ui| {
+        ui.add_sized(egui::vec2(18.0, 18.0), egui::Label::new(RichText::new(value.to_string()).strong().color(text_primary())));
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(120.0, 18.0), egui::Sense::click_and_drag());
+        let radius = rect.height() / 2.0;
+        if let Some(pos) = response.interact_pointer_pos() {
+            let span = (rect.width() - 2.0 * radius).max(1.0);
+            let t = ((pos.x - rect.left() - radius) / span).clamp(0.0, 1.0);
+            // `t` is clamped to 0..=1, so the offset never leaves 0..=(max - min).
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let offset = (f64::from(max - min) * f64::from(t)).round() as u32;
+            let picked = min + offset;
+            if picked != *value {
+                *value = picked;
+                response.mark_changed();
+            }
+        }
+        if ui.is_rect_visible(rect) {
+            let t = if max > min { f32::from(u16::try_from(*value - min).unwrap_or(0)) / f32::from(u16::try_from(max - min).unwrap_or(1)) } else { 0.0 };
+            ui.painter().add(crate::metal_tex::slot(ui.ctx(), rect, Color32::from_rgb(0x3a, 0x37, 0x34)));
+            let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+            let lit = egui::Rect::from_min_max(rect.left_top(), egui::pos2(knob_x, rect.bottom()));
+            ui.painter().with_clip_rect(lit).add(crate::metal_tex::slot(ui.ctx(), rect, ACCENT_BLUE));
+            ui.painter().add(crate::metal_tex::knob(ui.ctx(), egui::pos2(knob_x, rect.center().y), radius - 2.0, Color32::WHITE));
+        }
+        response
+    })
+    .inner
+}
+
 /// One cell of a picker list: a fixed-size button that is filled in the accent colour while it is the chosen one.
 fn picker_cell(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Response {
     let (fill, color) = if selected { (ACCENT_BLUE, Color32::WHITE) } else { (Color32::TRANSPARENT, text_primary()) };
     ui.add_sized(egui::vec2(46.0, 24.0), egui::Button::new(RichText::new(text).color(color).size(14.0)).fill(fill).frame(selected).rounding(4.0))
 }
 
-/// A popup time-of-day picker (hour 1-12, minute 00-59 and AM/PM as three columns, each a scrollable list that opens at the
-/// chosen value) for every wall-clock time setting in the app, instead of text fields a user could type an out-of-range value
-/// into. Edits only take effect with "OK"; "Cancel" or Escape leave `hour`/`minute`/`is_pm` as they were, using a staged copy
-/// kept in egui's per-widget temporary data while the popup is open.
+/// The stored 1..=12 hour text with `pm` as a 24h hour (0..24); `None` for an empty or unreadable hour.
+pub(crate) fn hour_24(hour: &str, pm: bool) -> Option<u32> {
+    let h12: u32 = hour.parse().ok().filter(|h| (1..=12).contains(h))?;
+    let h = if h12 == 12 { 0 } else { h12 };
+    Some(if pm { h + 12 } else { h })
+}
+
+/// The reverse of `hour_24`: a 24h hour as the stored 1..=12 text and its `pm`.
+pub(crate) fn hour_12(hour24: u32) -> (String, bool) {
+    let pm = hour24 >= 12;
+    let h12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    (h12.to_string(), pm)
+}
+
+/// A popup time-of-day picker for every wall-clock time setting in the app, instead of text fields a user could type an
+/// out-of-range value into: hour and minute as two scrollable lists that open at the chosen value, 12h with an AM/PM list in
+/// English, 24h (no AM/PM) in German. Edits only take effect with "OK"; "Cancel" or Escape leave `hour`/`minute`/`is_pm` as
+/// they were (always stored the English way, 1..=12 and `is_pm`, regardless of how they are shown), using a staged copy kept
+/// in egui's per-widget temporary data while the popup is open.
 pub fn time_picker(ui: &mut egui::Ui, id_salt: &str, hour: &mut String, minute: &mut String, is_pm: &mut bool) {
+    let german = strategy::dates::german();
+    let shown = |hour: &str, minute: &str, pm: bool| -> String {
+        if hour.is_empty() {
+            return "--:--".to_string();
+        }
+        if german {
+            hour_24(hour, pm).map_or_else(|| "--:--".to_string(), |h| format!("{h:02}:{minute}"))
+        } else {
+            format!("{hour}:{minute} {}", if pm { "PM" } else { "AM" })
+        }
+    };
     let popup_id = ui.make_persistent_id(id_salt);
     let fresh_id = popup_id.with("fresh");
-    let button_label = if hour.is_empty() { "--:--".to_string() } else { format!("{hour}:{minute} {}", if *is_pm { "PM" } else { "AM" }) };
-    let response = ui.add(MetalButton::new(RichText::new(button_label).strong()).min_size(egui::vec2(92.0, 24.0)));
+    let response = ui.add(MetalButton::new(RichText::new(shown(hour, minute, *is_pm)).strong()).min_size(egui::vec2(92.0, 24.0)));
     if response.clicked() {
         // (Re-)seed the staged copy with the real current value every time the popup is opened,
         // so a previous cancel never leaves stale picks behind for next time.
@@ -491,17 +553,24 @@ pub fn time_picker(ui: &mut egui::Ui, id_salt: &str, hour: &mut String, minute: 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new("Hour").small().color(muted_text()));
+                ui.label(RichText::new(if german { "Stunde" } else { "Hour" }).small().color(muted_text()));
                 egui::ScrollArea::vertical().id_salt((id_salt, "h")).max_height(168.0).auto_shrink([true, false]).show(ui, |ui| {
-                    for h in 1..=12 {
-                        let label = h.to_string();
-                        let selected = staged_hour == label;
+                    let staged_24 = hour_24(&staged_hour, staged_pm);
+                    for h in if german { 0..24 } else { 1..13 } {
+                        let label = if german { format!("{h:02}") } else { h.to_string() };
+                        let selected = if german { staged_24 == Some(h) } else { staged_hour == label };
                         let cell = picker_cell(ui, &label, selected);
                         if selected && fresh {
                             cell.scroll_to_me(Some(egui::Align::Center));
                         }
                         if cell.clicked() {
-                            staged_hour = label;
+                            if german {
+                                let (h12, pm) = hour_12(h);
+                                staged_hour = h12;
+                                staged_pm = pm;
+                            } else {
+                                staged_hour = label;
+                            }
                         }
                     }
                 });
@@ -522,23 +591,23 @@ pub fn time_picker(ui: &mut egui::Ui, id_salt: &str, hour: &mut String, minute: 
                     }
                 });
             });
-            ui.vertical(|ui| {
-                ui.label(RichText::new("AM/PM").small().color(muted_text()));
-                if picker_cell(ui, "AM", !staged_pm).clicked() {
-                    staged_pm = false;
-                }
-                if picker_cell(ui, "PM", staged_pm).clicked() {
-                    staged_pm = true;
-                }
-            });
+            if !german {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("AM/PM").small().color(muted_text()));
+                    if picker_cell(ui, "AM", !staged_pm).clicked() {
+                        staged_pm = false;
+                    }
+                    if picker_cell(ui, "PM", staged_pm).clicked() {
+                        staged_pm = true;
+                    }
+                });
+            }
         });
         ui.data_mut(|d| d.insert_temp(popup_id, (staged_hour.clone(), staged_minute.clone(), staged_pm)));
         ui.add_space(6.0);
         ui.separator();
         ui.horizontal(|ui| {
-            let chosen =
-                if staged_hour.is_empty() { "--:--".to_string() } else { format!("{staged_hour}:{staged_minute} {}", if staged_pm { "PM" } else { "AM" }) };
-            ui.label(RichText::new(chosen).strong());
+            ui.label(RichText::new(shown(&staged_hour, &staged_minute, staged_pm)).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(MetalButton::new(RichText::new("OK").color(Color32::WHITE).strong()).fill(ACCENT_BLUE).min_size(egui::vec2(52.0, 24.0))).clicked() {
                     hour.clone_from(&staged_hour);
@@ -1075,6 +1144,8 @@ pub struct TradeRowView {
     /// The order reference of the opening order, as TWS shows it (`TP-137`).
     pub order_id: String,
     pub expiry: String,
+    /// The calendar days to the expiry (`-` without one).
+    pub dte: String,
     pub kind: String,
     pub strikes: String,
     pub qty: String,
@@ -1096,11 +1167,11 @@ pub struct TradeRowView {
 }
 
 /// The Dashboard's list of the trades this app opened today, with live bid, mid, ask and profit.
-/// `titles` are the twelve column headers (Trade, Order Ref, Strikes, Expiry, Qty, Open, Stop, Target, Bid, Mid, Ask, P/L).
+/// `titles` are the thirteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Stop, Target, Bid, Mid, Ask, P/L).
 /// The list of today's trades. The result holds the stored indexes of the trades clicked and double-clicked in this
 /// frame (see `next_selection`). `selected` is shown with a tick.
-pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 12], selected: Option<usize>) -> RowClicks {
-    let weights = [2.0, 1.2, 2.4, 1.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 13], selected: Option<usize>) -> RowClicks {
+    let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
     let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (title, weight))| TableColumn::new(*title, weight, i >= 4)).collect();
     let cells: Vec<Vec<TableCell>> = rows
         .iter()
@@ -1119,6 +1190,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 12],
                 plain(&r.order_id),
                 plain(&r.strikes),
                 plain(&r.expiry),
+                plain(&r.dte),
                 plain(&r.qty),
                 plain(&r.open),
                 match &r.stop_note {
@@ -1138,7 +1210,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 12],
     let position = selected.and_then(|index| rows.iter().position(|r| r.index == index));
     // Only an open trade can be selected (its buttons are under the list); a closed one has nothing to act on.
     let locked: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.status != crate::trade_summary::TradeStatus::Open.as_str()).map(|(i, _)| i).collect();
-    let keys = ["trade", "order_ref", "strikes", "expiry", "qty", "open", "stop", "target", "bid", "mid", "ask", "profit"];
+    let keys = ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "stop", "target", "bid", "mid", "ask", "profit"];
     let clicks = arranged_table(ui, "trade_table", &keys, &columns, &cells, Some(RowSelection { selected: position, ticked: &[], locked: &locked }));
     let index_of = |row: Option<usize>| row.and_then(|row| rows.get(row)).map(|r| r.index);
     RowClicks { clicked: index_of(clicks.clicked), double_clicked: index_of(clicks.double_clicked) }
@@ -1879,6 +1951,24 @@ pub fn price_readout(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_24h_hour_round_trips_with_the_stored_12h_hour_and_pm() {
+        // Midnight and noon are the two that do not just add or subtract 12.
+        assert_eq!(hour_24("12", false), Some(0), "12 AM is midnight");
+        assert_eq!(hour_24("12", true), Some(12), "12 PM is noon");
+        assert_eq!(hour_24("9", false), Some(9));
+        assert_eq!(hour_24("9", true), Some(21));
+        assert_eq!(hour_24("", false), None, "an empty hour (no time set) has no 24h hour");
+        assert_eq!(hour_24("13", false), None, "not a 12h hour");
+        for h24 in 0..24 {
+            let (h12, pm) = hour_12(h24);
+            assert_eq!(hour_24(&h12, pm), Some(h24), "{h24} round-trips through {h12} {pm}");
+        }
+        assert_eq!(hour_12(0), ("12".to_string(), false));
+        assert_eq!(hour_12(12), ("12".to_string(), true));
+        assert_eq!(hour_12(23), ("11".to_string(), true));
+    }
 
     #[test]
     fn a_compact_table_drops_columns_from_the_second_to_last_backwards_until_the_rest_is_readable() {

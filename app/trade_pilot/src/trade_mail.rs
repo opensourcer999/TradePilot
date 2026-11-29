@@ -1,5 +1,5 @@
 //! The texts of the trade notifications (opened, stopped, closed): an HTML body for the email with the
-//! trade and the table of today's trades, and a short plain text for the webhook. Plain logic, no `App`.
+//! trade and the table of open and today's trades, and a short plain text for the webhook. Plain logic, no `App`.
 
 use crate::storage::StoredTrade;
 use rust_decimal::Decimal;
@@ -30,7 +30,7 @@ fn opened_time(trade: &StoredTrade) -> &str {
     trade.opened.split_whitespace().last().unwrap_or("")
 }
 
-/// The table of today's trades.
+/// The table of open and today's trades.
 fn today_table(today: &[&StoredTrade], account: &dyn Fn(&str) -> String) -> String {
     let rows: String = today
         .iter()
@@ -53,13 +53,13 @@ fn today_table(today: &[&StoredTrade], account: &dyn Fn(&str) -> String) -> Stri
         })
         .collect();
     format!(
-        "<br><b>Trades today:</b><br><table cellpadding=\"4\"><tr><td>Time Opened</td><td>Account</td><td>Qty</td><td>Trade</td><td>Symbol</td>\
+        "<br><b>Your Trades:</b><br><table cellpadding=\"4\"><tr><td>Time Opened</td><td>Account</td><td>Qty</td><td>Trade</td><td>Symbol</td>\
          <td>Strikes</td><td>Open Price</td><td>Stop Target</td><td>Close Price</td><td>Status</td></tr>{rows}</table>"
     )
 }
 
 /// The mail about one or more trades: the heading lines (HTML-safe text), the account the subject names, and
-/// the table of today's trades below.
+/// the table of open and today's trades below.
 fn mail(title: &str, account: &str, lines: &[String], today: &[&StoredTrade], mask: &dyn Fn(&str) -> String) -> TradeMail {
     let heading: String = std::iter::once(title).chain(lines.iter().map(String::as_str)).map(|line| escape(line) + "<br>").collect();
     let text = std::iter::once(title).chain(lines.iter().map(String::as_str)).collect::<Vec<_>>().join("\n");

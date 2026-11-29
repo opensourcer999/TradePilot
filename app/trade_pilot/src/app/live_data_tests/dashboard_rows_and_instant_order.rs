@@ -27,6 +27,17 @@ fn executions_are_listed_newest_first_and_equal_times_keep_the_later_one_on_top(
 }
 
 #[test]
+fn a_row_shows_no_value_once_tws_reports_no_position_left_for_its_trade() {
+    let (mut app, _commands) = connected_app();
+    app.trades_stored.push(stored_put_spread());
+    // TWS has reported its positions (none of them this trade's legs): valuing it live would show a leftover quote, not the truth.
+    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.poll_tws();
+    let row = app.trade_row_views().into_iter().next().unwrap();
+    assert_eq!((row.bid.as_str(), row.ask.as_str(), row.profit.as_str()), ("-", "-", "-"));
+}
+
+#[test]
 fn a_row_of_the_trade_list_knows_its_stored_trade_so_a_click_can_select_it_for_closing() {
     let (mut app, _commands) = connected_app();
     let open = |strikes: &str, status: &str| StoredTrade { strikes: strikes.into(), status: status.into(), ..stored_put_spread() };

@@ -40,8 +40,13 @@ impl App {
             self.log(&format!("WARNING: risk check: {symbol} x{contracts} refused - {reason}"));
             return Err(reason);
         }
-        let open_contracts =
-            self.trades_stored.iter().filter(|t| t.is_open() && t.symbol == symbol).map(StoredTrade::remaining_qty).fold(0_u32, u32::saturating_add);
+        // A trade TWS has no position left for (its price unknown, so it is still "open" on record) holds nothing real any more.
+        let open_contracts = self
+            .trades_stored
+            .iter()
+            .filter(|t| t.is_open() && t.symbol == symbol && !self.position_gone(t))
+            .map(StoredTrade::remaining_qty)
+            .fold(0_u32, u32::saturating_add);
         // An open trade without a quote makes today's result unknown; the closed trades alone still count.
         let today_profit = profit_summary(&self.trades_today).map(|profit| profit.total().unwrap_or(profit.closed));
         let orders_last_minute = u32::try_from(self.watch.entries_sent.len()).unwrap_or(u32::MAX);

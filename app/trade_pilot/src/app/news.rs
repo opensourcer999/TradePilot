@@ -54,6 +54,13 @@ pub(super) struct NewsState {
     pub(super) seen: Option<SeenNews>,
     /// The item that is opened (its address, or its headline without one).
     opened: Option<String>,
+    /// While the News screen is open: the time of the newest item seen before it was opened. Newer items are listed first and marked
+    /// as new, also after they count as seen.
+    new_after: Option<i64>,
+    /// The frame the News screen was last drawn in, to tell when it is opened anew.
+    page_frame: Option<u64>,
+    /// "Show news" on the Dashboard has set `new_after` to what was seen before it took everything as seen; the News screen keeps it.
+    opened_by_show: bool,
 }
 
 /// Whether the feed is to be loaded now: when it was never asked for, every `REFRESH_AFTER`, and after a failed load every `RETRY_AFTER`.
@@ -72,6 +79,25 @@ struct NewsRow {
     title: String,
     text: String,
     translated: bool,
+    /// Arrived since the person last looked at the news.
+    fresh: bool,
+}
+
+/// The items in the order of the News screen, each with whether it is new (published after `new_after`): the new ones first, newest
+/// first, so they are on the screen even when they are not US news or not the newest; then the others in the order of the feed.
+fn page_order(items: &[NewsItem], new_after: Option<i64>) -> Vec<(NewsItem, bool)> {
+    let is_new = |item: &NewsItem| new_after.is_some_and(|after| item.published.timestamp() > after);
+    let mut fresh: Vec<NewsItem> = items.iter().filter(|item| is_new(item)).cloned().collect();
+    fresh.sort_by_key(|item| std::cmp::Reverse(item.published));
+    let rest = items.iter().filter(|item| !is_new(item)).cloned().map(|item| (item, false));
+    fresh.into_iter().map(|item| (item, true)).chain(rest).collect()
+}
+
+/// A small white word on a blue pill: "NEWS" on the Dashboard bulletin, "NEW" on a new item of the News screen.
+fn badge(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::none().fill(ACCENT_BLUE).rounding(10.0).inner_margin(egui::vec2(8.0, 1.0)).show(ui, |ui| {
+        ui.label(RichText::new(text).small().strong().color(egui::Color32::WHITE));
+    });
 }
 
 /// The strip behind a line of the list: the whole width of the card, a little taller than the line.
@@ -130,7 +156,8 @@ impl App {
         let Some(newest) = self.news.items.iter().map(|item| item.published.timestamp()).max() else { return };
         self.load_seen();
         let seen = self.news.seen.get_or_insert_with(SeenNews::default);
-        if seen.up_to == Some(newest) {
+        // Never back: a load with fewer items (a source that failed) must not make news that were seen count as new again.
+        if seen.up_to.is_some_and(|up_to| up_to >= newest) {
             return;
         }
         seen.up_to = Some(newest);
@@ -183,9 +210,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    egui::Frame::none().fill(ACCENT_BLUE).rounding(10.0).inner_margin(egui::vec2(8.0, 1.0)).show(ui, |ui| {
-                        ui.label(RichText::new(self.tr("NEWS", "NEWS")).small().strong().color(egui::Color32::WHITE));
-                    });
+                    badge(ui, self.tr("NEWS", "NEWS"));
                     ui.label(RichText::new(title).strong().color(text_primary()));
                     ui.label(RichText::new(newest).color(muted_text()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -198,6 +223,8 @@ impl App {
             });
         ui.add_space(10.0);
         if show {
+            self.news.new_after = self.seen_up_to();
+            self.news.opened_by_show = true;
             self.page = crate::i18n::Page::News;
         }
         if show || dismiss {
@@ -241,6 +268,15 @@ impl App {
     }
 
     pub(super) fn news_page(&mut self, ui: &mut egui::Ui) {
+        // Opened anew (not drawn in the frame before): the items newer than what was seen up to now are the new ones.
+        let frame = ui.ctx().cumulative_pass_nr();
+        // "Show news" has set `new_after` already, to what was seen before it.
+        let opened_anew = self.news.page_frame.is_none_or(|last| frame > last.saturating_add(1));
+        if opened_anew && !std::mem::take(&mut self.news.opened_by_show) {
+            self.load_seen();
+            self.news.new_after = self.seen_up_to();
+        }
+        self.news.page_frame = Some(frame);
         ui.horizontal(|ui| {
             ui.heading(RichText::new(self.tr("Economic News", "Wirtschaftsnachrichten")).color(self.heading_color()));
             ui.add_space(10.0);
@@ -305,8 +341,8 @@ impl App {
             usize::MAX
         };
         let mut rows: Vec<NewsRow> = Vec::new();
-        let shown: Vec<NewsItem> = self.news.items.iter().take(visible).cloned().collect();
-        for (index, item) in shown.into_iter().enumerate() {
+        let shown: Vec<(NewsItem, bool)> = page_order(&self.news.items, self.news.new_after).into_iter().take(visible).collect();
+        for (index, (item, fresh)) in shown.into_iter().enumerate() {
             let opened = self.news.opened.as_deref() == Some(item.key());
             if index < visible {
                 self.want_translation(&ctx, item.region, &item.title);
@@ -317,7 +353,7 @@ impl App {
             let title = self.translated(item.region, &item.title);
             let text = if opened { self.translated(item.region, &item.text) } else { None };
             let translated = title.is_some() || text.is_some();
-            rows.push(NewsRow { title: title.unwrap_or_else(|| item.title.clone()), text: text.unwrap_or_else(|| item.text.clone()), translated, item });
+            rows.push(NewsRow { title: title.unwrap_or_else(|| item.title.clone()), text: text.unwrap_or_else(|| item.text.clone()), translated, fresh, item });
         }
         let mut toggled: Option<String> = None;
         white_card(ui, |ui| {
@@ -338,7 +374,8 @@ impl App {
             ui.painter().set(header_strip, crate::widgets::plastic_strip(strip_of(ui, header.response.rect), 0, true));
             ui.add_space(6.0);
             let room_bottom = self.news.room_bottom;
-            for (line_index, NewsRow { item, title, text, translated }) in rows.iter().enumerate() {
+            let new_label = self.tr("NEW", "NEU");
+            for (line_index, NewsRow { item, title, text, translated, fresh }) in rows.iter().enumerate() {
                 // As many items as fit: no scroll bar. A line needs room for two lines of headline and the card's edge.
                 if room_bottom > 0.0 && room_bottom - ui.cursor().top() < ROW_ROOM {
                     break;
@@ -352,6 +389,9 @@ impl App {
                     cell(ui, 96.0, RichText::new(local.format(pattern).to_string()).color(text_primary()));
                     cell(ui, 56.0, RichText::new(local.format("%H:%M").to_string()).color(text_primary()));
                     cell(ui, 40.0, RichText::new(item.region.label()).small().strong().color(muted_text()));
+                    if *fresh {
+                        badge(ui, new_label);
+                    }
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         let title = RichText::new(title.as_str()).color(if opened { ACCENT_BLUE } else { text_primary() });
                         ui.add(egui::Label::new(if opened { title.strong() } else { title }).wrap());
@@ -421,6 +461,32 @@ mod tests {
         assert!(app.unseen_news().is_empty() && !app.has_unseen_news());
         deliver(&mut app, vec![item_at(5), item_at(4), item_at(3), item_at(2), item_at(1)]);
         assert_eq!(app.unseen_news().len(), 1);
+    }
+
+    #[test]
+    fn a_load_with_fewer_items_does_not_make_seen_news_new_again() {
+        let mut app = App::new(Some("test".to_string()), None);
+        deliver(&mut app, vec![item_at(4), item_at(3)]);
+        // A source fails: the next load has only older items. What was seen stays seen.
+        deliver(&mut app, vec![item_at(2)]);
+        app.mark_news_seen();
+        deliver(&mut app, vec![item_at(4), item_at(3), item_at(2)]);
+        assert!(app.unseen_news().is_empty(), "{:?}", app.unseen_news().iter().map(|i| i.title.as_str()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_news_screen_lists_the_new_items_first_and_marks_them() {
+        let foreign = |minute| news::test_item(news::Region::De, minute);
+        // In the order of the feed (US first) the new German item 5 comes after the older US items.
+        let items = vec![item_at(4), item_at(3), foreign(5), item_at(2), item_at(1)];
+        let order: Vec<(String, bool)> =
+            page_order(&items, Some(item_at(3).published.timestamp())).into_iter().map(|(item, fresh)| (item.title, fresh)).collect();
+        let expected: Vec<(String, bool)> =
+            [(foreign(5).title, true), ("US4".to_string(), true), ("US3".to_string(), false), ("US2".to_string(), false), ("US1".to_string(), false)]
+                .into_iter()
+                .collect();
+        assert_eq!(order, expected);
+        assert!(page_order(&items, None).iter().all(|(_, fresh)| !fresh), "before anything was seen nothing is new");
     }
 
     #[test]

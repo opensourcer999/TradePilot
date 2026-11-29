@@ -75,7 +75,7 @@ use crate::templates::{
 };
 use crate::theme::{
     card_bg, chrome_icon, content_bg, debug_log_color, header_text, muted_text, nav_inactive, paper_heading_color, placeholder_color, text_primary, topbar_bg,
-    warning_banner_bg, warning_banner_text, ACCENT_BLUE, GREEN_TXT, ORANGE_WARN, RED,
+    ACCENT_BLUE, GREEN_TXT, ORANGE_WARN, RED,
 };
 use crate::trade_entry;
 use crate::trade_entry::ComboLegSpec;
@@ -577,8 +577,11 @@ fn live_legs(t: &StoredTrade, chains: &OptionChains) -> Option<TradeLegs> {
     any.then_some(legs)
 }
 
-/// Where the log file is, or why it cannot be located.
+/// Where the log file is, or why it cannot be located; none in tests, which never write into the user's log.
 fn locate_log() -> (Option<PathBuf>, Option<String>) {
+    if cfg!(test) {
+        return (None, None);
+    }
     match log_path() {
         Ok(path) => (Some(path), None),
         Err(error) => (None, Some(format!("Cannot locate log file: {error}"))),
@@ -677,6 +680,31 @@ fn is_paper_account(account: &str) -> bool {
 /// Shows a TWS date (`yyyyMMdd`) the way the screens show dates (`i18n::show_date`); anything else is shown unchanged.
 fn format_date(yyyymmdd: &str) -> String {
     chrono::NaiveDate::parse_from_str(yyyymmdd.trim(), "%Y%m%d").map_or_else(|_| yyyymmdd.to_string(), show_date)
+}
+
+/// The calendar days from `today` to `expiry` (both yyyyMMdd), counted like the DTE of the option chain; `None` when one of them
+/// cannot be read (a stock has no expiry).
+fn days_to_expiry(expiry: &str, today: &str) -> Option<i64> {
+    let parse = |day: &str| chrono::NaiveDate::parse_from_str(day.trim(), "%Y%m%d").ok();
+    Some((parse(expiry)? - parse(today)?).num_days())
+}
+
+/// The DTE of `expiry` as a table shows it: the days from `today`, `-` without a readable expiry.
+fn dte_text(expiry: &str, today: &str) -> String {
+    days_to_expiry(expiry, today).map_or_else(|| "-".to_string(), |days| days.to_string())
+}
+
+#[cfg(test)]
+mod dte_tests {
+    use super::{days_to_expiry, dte_text};
+
+    #[test]
+    fn the_dte_counts_calendar_days_and_is_a_dash_without_an_expiry() {
+        assert_eq!(days_to_expiry("20261127", "20261127"), Some(0), "expires today");
+        assert_eq!(days_to_expiry("20261130", "20261127"), Some(3), "over the weekend");
+        assert_eq!(days_to_expiry("", "20261127"), None, "a stock");
+        assert_eq!((dte_text("20261218", "20261127"), dte_text("", "20261127")), ("21".to_string(), "-".to_string()));
+    }
 }
 
 /// The executions with the newest first: by TWS's time (`yyyyMMdd HH:mm:ss` sorts as text), and for the same
@@ -923,6 +951,9 @@ pub struct App {
     spx_etf_ratio: Option<f64>,
     /// Calendars (order id, strikes) whose near expiration was already reported this run.
     calendar_expiry_warned: Vec<(i32, String)>,
+    /// Open trades (by `StoredTrade::key`) the log already warned about: TWS reports no position left for any of their legs, but no
+    /// fill that closed them can be found among today's executions (see `check_closed_positions`).
+    position_gone_warned: HashSet<String>,
     /// What the watchers behind the warning mails remember (see `watch`).
     watch: crate::watch::WatchState,
     indicators: indicators::IndicatorState,
@@ -1052,9 +1083,13 @@ impl QuoteRow {
         }
     }
 
-    /// Yesterday's close: the one TWS ticks, else the last daily bar before today.
+    /// The last close: the dedicated daily bar before today (requested once no tick answers the subscription in time -
+    /// `request_unanswered_history`, a dated `TRADES` bar), else the `close` tick TWS sends with the subscription itself. The bar
+    /// wins when both are known: a real case outside trading hours had the tick's `close` field lag a whole session behind the
+    /// bar's (a weekend after a market holiday, the tick field stuck on the session before the holiday while the dated bar already
+    /// had the right one) - nothing marks a stale tick as stale, so the one with a date is trusted first.
     fn reference_close(&self) -> Option<f64> {
-        self.close.filter(|close| *close > 0.0).or(self.prev_close.filter(|close| *close > 0.0))
+        self.prev_close.filter(|close| *close > 0.0).or(self.close.filter(|close| *close > 0.0))
     }
 
     /// A new last price: remembers whether it is above or below the one before (an equal price keeps the direction).
@@ -1160,6 +1195,7 @@ fn blank_saved_settings() -> PersistedSettings {
         market_close_hour: String::new(),
         market_close_minute: String::new(),
         settings_ignore_accounts: String::new(),
+        known_accounts: Vec::new(),
         view_flags: ViewFlags { settings_logging_debug: false, settings_clean_logs: false },
         settings_cleanup_interval: String::new(),
         settings_grid_font: String::new(),
@@ -1185,6 +1221,7 @@ fn blank_saved_settings() -> PersistedSettings {
         risk_max_contracts_per_symbol: String::new(),
         risk_max_daily_loss: String::new(),
         risk_max_orders_per_minute: String::new(),
+        risk_max_contracts_live: 0,
         market_data_provider: String::new(),
         symbol_configs: Vec::new(),
         ticker_price_symbol: String::new(),
@@ -1275,6 +1312,7 @@ fn default_settings() -> PersistedSettings {
         market_close_hour: "4".to_string(),
         market_close_minute: "00".to_string(),
         settings_ignore_accounts: String::new(),
+        known_accounts: Vec::new(),
         view_flags: ViewFlags { settings_logging_debug: false, settings_clean_logs: true },
         settings_cleanup_interval: "90".to_string(),
         settings_grid_font: "14".to_string(),
@@ -1300,6 +1338,7 @@ fn default_settings() -> PersistedSettings {
         risk_max_contracts_per_symbol: "20".to_string(),
         risk_max_daily_loss: "1000".to_string(),
         risk_max_orders_per_minute: "10".to_string(),
+        risk_max_contracts_live: 1,
         market_data_provider: "TWS".to_string(),
         symbol_configs: Vec::new(),
         ticker_price_symbol: String::new(),
@@ -1420,9 +1459,9 @@ struct EntrySelection {
     /// The trade selected; `None` until one is found.
     outcome: Option<(TradeTemplate, trade_entry::EntryOutcome)>,
 }
-/// A conservative default order-quantity limit (`coding_guideline.md` section 8); not yet user-configurable in the
-/// UI - a fixed, documented starting value rather than an unlimited one, until a real Settings field for this
-/// is designed.
+/// A conservative default order-quantity limit (`coding_guideline.md` section 8): a fixed, documented starting
+/// value rather than an unlimited one. The live-account limit is the Settings slider (`risk_max_contracts_live`,
+/// `live_risk_limits`).
 fn default_risk_limits() -> OrderRiskLimits {
     OrderRiskLimits { max_quantity: core_types::Quantity::from_count(PAPER_MAX_ORDER_QUANTITY) }
 }
@@ -1433,12 +1472,15 @@ const PAPER_MAX_ORDER_QUANTITY: std::num::NonZeroU32 = match std::num::NonZeroU3
     None => std::num::NonZeroU32::MIN,
 };
 
-/// The largest quantity one order may have on a live account (contracts or combos), for now.
-const LIVE_MAX_ORDER_QUANTITY: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+/// The Settings slider's range for `risk_max_contracts_live` (1-10).
+const LIVE_MAX_CONTRACTS_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
 
-/// The limit for orders on a live account: `LIVE_MAX_ORDER_QUANTITY`, but never more than `paper`.
-fn live_risk_limits(paper: OrderRiskLimits) -> OrderRiskLimits {
-    OrderRiskLimits { max_quantity: core_types::Quantity::from_count(LIVE_MAX_ORDER_QUANTITY).min(paper.max_quantity) }
+/// The limit for orders on a live account: the Settings slider `risk_max_contracts_live` (clamped into
+/// `LIVE_MAX_CONTRACTS_RANGE`, so a settings file from before the slider existed loads as 1), but never more than `paper`.
+fn live_risk_limits(paper: OrderRiskLimits, max_contracts_live: u32) -> OrderRiskLimits {
+    let clamped = max_contracts_live.clamp(*LIVE_MAX_CONTRACTS_RANGE.start(), *LIVE_MAX_CONTRACTS_RANGE.end());
+    let count = std::num::NonZeroU32::new(clamped).unwrap_or(std::num::NonZeroU32::MIN);
+    OrderRiskLimits { max_quantity: core_types::Quantity::from_count(count).min(paper.max_quantity) }
 }
 
 /// Small bits of what the person did on the screens that no page owns.
@@ -1723,6 +1765,7 @@ impl App {
             housekeeping_day: None,
             spx_etf_ratio: None,
             calendar_expiry_warned: Vec::new(),
+            position_gone_warned: HashSet::new(),
             watch: crate::watch::WatchState::default(),
             indicators: indicators::IndicatorState::default(),
             triggers: triggers::TriggerState::default(),
@@ -2273,8 +2316,16 @@ impl App {
         if !self.check_trading_mode(&accounts) {
             return;
         }
-        let (kept, ignored): (Vec<String>, Vec<String>) =
-            accounts.into_iter().partition(|acct| !self.settings.settings_ignore_accounts.contains(acct.as_str()));
+        // Every account TWS has ever named for this login, for the checkbox list of Settings > Accounts: kept alongside the
+        // saved settings so seeing it again does not raise "Settings > unsaved changes" on its own.
+        for account in &accounts {
+            if !self.settings.known_accounts.contains(account) {
+                self.settings.known_accounts.push(account.clone());
+                self.settings_saved.known_accounts.push(account.clone());
+            }
+        }
+        let ignore: Vec<&str> = self.settings.settings_ignore_accounts.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+        let (kept, ignored): (Vec<String>, Vec<String>) = accounts.into_iter().partition(|acct| !ignore.contains(&acct.as_str()));
         self.instant.account = kept.get(1).or_else(|| kept.first()).cloned().unwrap_or_default();
         self.log(&format!(
             "TWS managed accounts: {}{}",
@@ -2400,10 +2451,17 @@ impl App {
             return;
         }
         let today = self.clock.new_york_today();
+        let mut debug_line = None;
         if let Some(row) = self.quotes.iter_mut().find(|row| row.history_req_id == Some(req_id)) {
-            if date < today {
+            let is_prev_close = date < today;
+            if is_prev_close {
                 row.prev_close = Some(close);
             }
+            debug_line = Some(format!(
+                "Historical daily bar for {}: {date} closed at {close}{}",
+                row.label,
+                if is_prev_close { " (taken as the last close)" } else { " (today's bar, not a close)" }
+            ));
             row.history = Some((close, date));
         } else if let Some(row) = self.quotes.iter_mut().find(|row| row.bars_req_id == Some(req_id)).filter(|_| close > 0.0) {
             row.set_last(close);
@@ -2411,6 +2469,9 @@ impl App {
             row.acknowledged = true;
         } else if let Some(row) = self.quotes.iter_mut().find(|row| row.curve_req_id == Some(req_id)).filter(|_| close > 0.0) {
             push_curve_point(&mut row.curve, date, close);
+        }
+        if let Some(line) = debug_line {
+            self.debug(&line);
         }
     }
 
@@ -2459,7 +2520,8 @@ impl App {
                 if is_paper == self.link.trading_live {
                     "blocked (account does not match the Live/Paper switch)".to_string()
                 } else if self.link.trading_live {
-                    format!("enabled (Live, at most {LIVE_MAX_ORDER_QUANTITY} contract per order)")
+                    let max = self.order_risk_limits().max_quantity.get();
+                    format!("enabled (Live, at most {max} contract{} per order)", if max == Decimal::ONE { "" } else { "s" })
                 } else {
                     "enabled (Paper Trading)".to_string()
                 },
@@ -2485,6 +2547,7 @@ impl App {
                 _ => {}
             }
         }
+        let mut debug_line = None;
         if let Some(row) = self.quotes.iter_mut().find(|row| row.req_id == ticker_id) {
             row.acknowledged = true;
             match tick_type {
@@ -2494,10 +2557,16 @@ impl App {
                     row.set_last(price);
                     row.last_update = Some(self.clock.local().format("%H:%M:%S").to_string());
                 }
-                TICK_CLOSE | TICK_DELAYED_CLOSE => row.close = Some(price),
+                TICK_CLOSE | TICK_DELAYED_CLOSE => {
+                    row.close = Some(price);
+                    debug_line = Some(format!("TWS close tick for {}: {price} (reqId {ticker_id})", row.label));
+                }
                 TICK_OPEN | TICK_DELAYED_OPEN => row.open = Some(price),
                 _ => {}
             }
+        }
+        if let Some(line) = debug_line {
+            self.debug(&line);
         }
     }
 
@@ -2722,7 +2791,7 @@ impl App {
     /// The quantity limit that applies now: the paper limit, or the stricter one of a live account.
     fn order_risk_limits(&self) -> OrderRiskLimits {
         if self.link.trading_live {
-            live_risk_limits(self.risk_limits)
+            live_risk_limits(self.risk_limits, self.settings.risk_max_contracts_live)
         } else {
             self.risk_limits
         }
@@ -2731,6 +2800,15 @@ impl App {
     /// The account matches the Live/Paper switch ("DU..." only in Paper Trading, any other only in Live).
     fn account_matches_mode(&self, account: &str) -> bool {
         looks_like_paper_account(account) != self.link.trading_live
+    }
+
+    /// `trade` is still open on record, but TWS reports no position left for any of its legs (`check_closed_positions` could not find
+    /// the price it closed at). Only "Mark Closed" may resolve it: a closed trade must not keep offering order actions (`coding_guideline.md`
+    /// section 8), and sending a new order for a position that is not there would do nothing useful at best.
+    fn position_gone(&self, trade: &StoredTrade) -> bool {
+        // Before TWS has reported its positions once (just connected, or a test that never sends any), an empty `self.positions`
+        // is not evidence of anything: nothing is "gone" yet, it simply has not been heard from (`coding_guideline.md` section 0).
+        self.loaded.positions_loaded && crate::reconcile::position_gone(trade, &self.positions)
     }
 
     fn next_request_id(&mut self) -> i32 {
@@ -2917,9 +2995,12 @@ impl App {
         let market_open = self.market_is_open();
         for i in 0..self.quotes.len() {
             let Some(quote) = self.quotes.get(i) else { continue };
-            // `attempts > 1` means the first timeout has already passed (the retry restarted the clock).
+            // `attempts > 1` means the first timeout has already passed (the retry restarted the clock). `acknowledged` alone is
+            // not enough to skip this: TWS sends `tickReqParams` for a subscription almost at once, long before any price tick,
+            // so a subscription can be "acknowledged" and still have given no real price at all (the real-world case this fixes:
+            // the market closed, TWS confirms the subscription, then sends nothing further - no last price, ever).
             let waited = quote.attempts > 1 || now.saturating_duration_since(quote.requested_at) >= QUOTE_ACK_TIMEOUT;
-            if quote.acknowledged || !waited {
+            if quote.last.is_some() || !waited {
                 continue;
             }
             let want_bars = market_open && quote.bars_req_id.is_none() && BAR_FED_SYMBOLS.contains(&quote.label.as_str());
@@ -3048,6 +3129,7 @@ impl App {
         let money = |v: Option<Decimal>| {
             v.map_or_else(|| "-".to_string(), |v| format!("{:.2}", v.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)))
         };
+        let today = self.clock.new_york_today();
         self.trades_stored
             .iter()
             .enumerate()
@@ -3060,7 +3142,10 @@ impl App {
             })
             .map(|(index, t)| {
                 let price_open: Option<Decimal> = (!t.entry_unknown).then_some(t.price_open);
-                let (bid, ask, profit) = if t.is_open() {
+                let (bid, ask, profit) = if t.is_open() && self.position_gone(t) {
+                    // TWS has no position left for it: a live quote would value legs that are not held any more.
+                    (None, None, None)
+                } else if t.is_open() {
                     match (live_legs(t, &self.chains), price_open) {
                         (Some(legs), Some(open)) => (
                             legs.current_bid(&t.trade_type),
@@ -3083,6 +3168,7 @@ impl App {
                     account: mask_account(&t.account),
                     order_id: crate::trade_rebuild::trade_ref(t.order_id),
                     expiry: format_date(&t.expiry),
+                    dte: dte_text(&t.expiry, &today),
                     kind: t.trade_type.clone(),
                     status: t.status.clone(),
                     strikes: t.strikes.clone(),
@@ -3124,8 +3210,49 @@ impl App {
         self.check_timed_exits(self.clock.new_york());
         self.check_profit_target_cancels(self.clock.new_york());
         self.check_stop_coverage();
+        self.check_closed_positions();
         self.daily_csv_tick();
         self.trades_today = self.trades_stored.iter().filter_map(|t| self.record_of(t)).collect();
+    }
+
+    /// Finds open trades TWS reports no position left for in any leg, closed by a fill this app neither placed nor tracks as one of
+    /// the trade's own orders (closed by hand in TWS, say, or under another client id - see `reconcile::position_gone`). Closed at the
+    /// price of today's matching executions when `reconcile::untracked_closing_fill` finds every leg covered; otherwise the trade stays
+    /// open (its Dashboard row then has nothing live to value it by) and the log names it once, since a guessed price would be worse
+    /// than asking the person for "Mark Closed" with the number TWS shows - the common case when the close was on an earlier day,
+    /// which TWS's own `reqExecutions` answer no longer covers.
+    fn check_closed_positions(&mut self) {
+        if !self.loaded.positions_loaded {
+            return;
+        }
+        let mut gone: Vec<(usize, StoredTrade, Option<Decimal>)> = Vec::new();
+        for (index, trade) in self.trades_stored.iter().enumerate() {
+            if self.position_gone(trade) {
+                let price = crate::reconcile::untracked_closing_fill(trade, &self.exec_history).map(|(_, price)| price);
+                gone.push((index, trade.clone(), price));
+            } else {
+                self.position_gone_warned.remove(&trade.key());
+            }
+        }
+        for (index, trade, price) in gone {
+            let label = trade.label();
+            let warn = |app: &mut Self, reason: &str| {
+                if app.position_gone_warned.insert(trade.key()) {
+                    app.log(&format!("WARNING: {label}: TWS reports no position left for it, but {reason} - use Mark Closed with the price TWS shows"));
+                }
+            };
+            match price {
+                None => warn(self, "its closing price cannot be found among today's executions (a close from an earlier day is never among them)"),
+                Some(price) => match self.average_close_price(&trade, price) {
+                    Some(average) => {
+                        self.cancel_orders_of(&trade);
+                        self.position_gone_warned.remove(&trade.key());
+                        self.finish_trade(index, TradeStatus::ClosedOther, average, "no position left in TWS");
+                    }
+                    None => warn(self, "its closing price cannot be averaged with the profit targets hit so far"),
+                },
+            }
+        }
     }
 
     /// Says in the log, once per trade, that the stop of an open trade covers fewer contracts than it holds (a late fill made the trade
@@ -3449,16 +3576,25 @@ impl App {
                 // the Live/Paper switch when TWS named it (`check_trading_mode`).
                 bar_separator(ui);
                 let (accent, label) = match (self.session.account_is_paper, self.link.trading_live) {
-                    (Some(true), false) => (STATUS_OK, self.tr("Paper account · orders enabled", "Paper-Konto · Orders aktiviert")),
+                    (Some(true), false) => (STATUS_OK, self.tr("Paper account · orders enabled", "Paper-Konto · Orders aktiviert").to_string()),
                     (Some(false), true) => {
-                        (STATUS_PENDING, self.tr("Live account · orders enabled (max. 1 contract)", "Live-Konto · Orders aktiviert (max. 1 Kontrakt)"))
+                        let max = self.order_risk_limits().max_quantity.get();
+                        (
+                            STATUS_PENDING,
+                            if self.german() {
+                                format!("Live-Konto · Orders aktiviert (max. {max} Kontrakt{})", if max == Decimal::ONE { "" } else { "e" })
+                            } else {
+                                format!("Live account · orders enabled (max. {max} contract{})", if max == Decimal::ONE { "" } else { "s" })
+                            },
+                        )
                     }
-                    (Some(_), _) => {
-                        (STATUS_ERROR, self.tr("Account does not match the mode · orders blocked", "Konto passt nicht zum Modus · Orders blockiert"))
-                    }
-                    (None, _) => (STATUS_NEUTRAL, self.tr("Account type unknown · orders blocked", "Kontotyp unbekannt · Orders blockiert")),
+                    (Some(_), _) => (
+                        STATUS_ERROR,
+                        self.tr("Account does not match the mode · orders blocked", "Konto passt nicht zum Modus · Orders blockiert").to_string(),
+                    ),
+                    (None, _) => (STATUS_NEUTRAL, self.tr("Account type unknown · orders blocked", "Kontotyp unbekannt · Orders blockiert").to_string()),
                 };
-                let item = status_item(ui, accent, label);
+                let item = status_item(ui, accent, &label);
                 if !self.instant.account.is_empty() {
                     item.on_hover_text(format!("IB:{}", self.instant.account));
                 }

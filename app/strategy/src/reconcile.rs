@@ -5,6 +5,7 @@
 
 use crate::pricing::dec;
 use crate::records::{StoredExecution, StoredTrade};
+use broker::Position;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -74,15 +75,14 @@ pub fn reconcile_trade(trade: &StoredTrade, working: &[i32], executions: &[Store
     Reconciliation::Missing { filled: filled_ids, missing, stop_gone }
 }
 
-/// What the option fills of `order_id` closed: the contracts (its smallest leg) and the price per contract, positive when the fills
-/// brought money and negative when they cost it - the sign of `StoredTrade::price_close`. A fill that TWS reported twice counts once.
-/// `None` without option fills of the order or with a price that cannot be computed.
-#[must_use]
-pub fn fill_of_order(executions: &[StoredExecution], order_id: i32) -> Option<(u32, Decimal)> {
+/// The contracts (the smallest leg) and the price per contract of the option fills `executions` gives (already filtered to the ones
+/// that count): positive when they brought money, negative when they cost it - the sign of `StoredTrade::price_close`. A fill reported
+/// twice counts once. `None` without a fill or a price that cannot be computed.
+fn fills_value<'a>(executions: impl Iterator<Item = &'a StoredExecution>) -> Option<(u32, Decimal)> {
     let mut seen: Vec<&str> = Vec::new();
     // Per option: the contracts filled and the money they brought (sold) or cost (bought).
     let mut legs: Vec<(i32, Decimal, Decimal)> = Vec::new();
-    for e in executions.iter().filter(|e| e.order_id == order_id && e.sec_type == "OPT") {
+    for e in executions {
         if seen.contains(&e.exec_id.as_str()) {
             continue;
         }
@@ -106,6 +106,57 @@ pub fn fill_of_order(executions: &[StoredExecution], order_id: i32) -> Option<(u
     }
     let price = total.checked_div(units)?.round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
     Some((contracts, price.normalize()))
+}
+
+/// What the option fills of `order_id` closed: the contracts (its smallest leg) and the price per contract, positive when the fills
+/// brought money and negative when they cost it - the sign of `StoredTrade::price_close`. A fill that TWS reported twice counts once.
+/// `None` without option fills of the order or with a price that cannot be computed.
+#[must_use]
+pub fn fill_of_order(executions: &[StoredExecution], order_id: i32) -> Option<(u32, Decimal)> {
+    fills_value(executions.iter().filter(|e| e.order_id == order_id && e.sec_type == "OPT"))
+}
+
+/// Whether every leg `trade` holds has no position left in TWS for its account: the position was closed by something this trade does
+/// not track as one of its own orders (a manual close in TWS, say, or one placed under another client id). `false` for a trade that is
+/// not open, one whose legs `trade_exit::close_legs` has nothing for (a type this app does not value live), or one with at least one
+/// leg TWS still reports a position for.
+#[must_use]
+pub fn position_gone(trade: &StoredTrade, positions: &[Position]) -> bool {
+    if !trade.is_open() {
+        return false;
+    }
+    let legs = crate::trade_exit::close_legs(trade);
+    if legs.is_empty() {
+        return false;
+    }
+    !legs.iter().any(|leg| positions.iter().any(|p| p.account == trade.account && p.contract_id.trim().parse::<i32>() == Ok(leg.con_id)))
+}
+
+/// The price a reconciliation finds for the position `position_gone` reports missing: what closing `trade` actually cost or brought,
+/// per contract, from the fills of its legs that are not among its own tracked orders (its opening order, its exit orders, its close
+/// order) - the sign of `StoredTrade::price_close`. `None` unless such fills cover exactly `trade.remaining_qty()` of every leg: a
+/// close from an earlier day is never among `executions`, TWS's own `reqExecutions` answer only ever holding the current trading day
+/// (see `broker::ExecutionRow`'s doc) - that case needs `Mark Closed` with the price taken from TWS by hand, not a guess here.
+#[must_use]
+pub fn untracked_closing_fill(trade: &StoredTrade, executions: &[StoredExecution]) -> Option<(u32, Decimal)> {
+    let legs = crate::trade_exit::close_legs(trade);
+    if legs.is_empty() {
+        return None;
+    }
+    let con_ids: Vec<i32> = legs.iter().map(|l| l.con_id).collect();
+    let mut known_orders = trade.exit_order_ids();
+    known_orders.push(trade.order_id);
+    known_orders.extend(trade.close_order_id);
+    let matching: Vec<&StoredExecution> = executions
+        .iter()
+        .filter(|e| e.sec_type == "OPT" && e.account == trade.account && con_ids.contains(&e.con_id) && !known_orders.contains(&e.order_id))
+        .collect();
+    // Every leg must show up, not only enough of them to look like a whole position by coincidence.
+    if !con_ids.iter().all(|id| matching.iter().any(|e| e.con_id == *id)) {
+        return None;
+    }
+    let (contracts, price) = fills_value(matching.into_iter())?;
+    (contracts == trade.remaining_qty()).then_some((contracts, price))
 }
 
 /// How many contracts the stop of `trade` covers when that is fewer than the trade holds: `Some((covered, held))`. `remaining` are the
@@ -279,5 +330,72 @@ mod tests {
         t.adjustments = Some(StopAdjustments { replace_pending: false, ..StopAdjustments::default() });
         assert_eq!(reconcile_trade(&t, &[11, 12], &[], true), Reconciliation::Working);
         assert_eq!(reconcile_trade(&t, &[12], &[], true), Reconciliation::Missing { filled: vec![], missing: vec![11], stop_gone: true });
+    }
+
+    /// A put spread taken over from positions (order id -1, no exit orders yet), its short the con id 1, its long the con id 2. The
+    /// account matches `fill_of`'s, so the closing-fill tests below can reuse it.
+    fn imported_trade() -> StoredTrade {
+        serde_json::from_str(
+            r#"{"day":"2026-11-27","opened":"","account":"DU1","symbol":"SPX","trade_type":"PutSpread","strikes":"7300/7280 P",
+                "order_id":-1,"qty":1,"multiplier":100,"price_open":"2.17","delta":0.0,
+                "short_put":{"con_id":1,"strike":"7300"},"long_put":{"con_id":2,"strike":"7280"}}"#,
+        )
+        .unwrap()
+    }
+
+    fn position(account: &str, con_id: i32, quantity: f64) -> Position {
+        Position {
+            account: account.into(),
+            contract_id: con_id.to_string(),
+            symbol: "SPX".into(),
+            security_type: "OPT".into(),
+            expiry: "20261130".into(),
+            strike: 0.0,
+            right: "P".into(),
+            multiplier: Some(100.0),
+            quantity,
+            average_cost: None,
+        }
+    }
+
+    #[test]
+    fn a_position_still_held_in_either_leg_means_the_trade_is_not_gone() {
+        let t = imported_trade();
+        assert!(!position_gone(&t, &[position("DU1", 1, -1.0), position("DU1", 2, 1.0)]), "both legs still held");
+        assert!(!position_gone(&t, &[position("DU1", 1, -1.0)]), "the short alone still held");
+        assert!(!position_gone(&t, &[position("DU1", 2, 1.0)]), "the long alone still held");
+        assert!(position_gone(&t, &[position("DU2", 1, -1.0)]), "a position under another account does not cover this trade's account");
+        assert!(position_gone(&t, &[]), "neither leg has a position left");
+        assert!(position_gone(&t, &[position("DU1", 99, 1.0)]), "a position of another contract says nothing about these legs");
+        let closed = StoredTrade { status: "Closed".into(), ..imported_trade() };
+        assert!(!position_gone(&closed, &[]), "a trade that is not open has nothing to be gone");
+    }
+
+    #[test]
+    fn the_untracked_fills_of_a_trades_own_legs_give_its_closing_price() {
+        let leg = |id: &str, order_id: i32, con_id: i32, side: &str, price: f64| StoredExecution {
+            exec_id: id.into(),
+            con_id,
+            side: side.into(),
+            quantity: 1.0,
+            price,
+            ..fill_of(order_id)
+        };
+        let t = imported_trade();
+        // Closed by a manual order (id 50) in TWS: the short (con id 1) bought back at 44.92, the long (con id 2) sold at 36.92.
+        let closing = [leg("a", 50, 1, "BOT", 44.92), leg("b", 50, 2, "SLD", 36.92)];
+        assert_eq!(untracked_closing_fill(&t, &closing), Some((1, Decimal::new(-800, 2))), "36.92 - 44.92 = -8.00");
+        // The entry fill under the trade's own (negative) order id is not mistaken for a close.
+        let mut with_entry = closing.to_vec();
+        with_entry.push(leg("c", -1, 1, "SLD", 100.0));
+        assert_eq!(untracked_closing_fill(&t, &with_entry), Some((1, Decimal::new(-800, 2))));
+        // A stop TradePilot does track (order 11) is not an "untracked" fill, even though it closed the legs.
+        let mut tracked = t.clone();
+        tracked.stop_order_id = Some(11);
+        let its_own_stop = [leg("a", 11, 1, "BOT", 44.92), leg("b", 11, 2, "SLD", 36.92)];
+        assert_eq!(untracked_closing_fill(&tracked, &its_own_stop), None, "its own stop fills through the usual path, not this one");
+        // Only one leg found (the other leg's fill is missing, e.g. from a day reqExecutions no longer returns): no guess.
+        assert_eq!(untracked_closing_fill(&t, &[leg("a", 50, 1, "BOT", 44.92)]), None);
+        assert_eq!(untracked_closing_fill(&t, &[]), None);
     }
 }

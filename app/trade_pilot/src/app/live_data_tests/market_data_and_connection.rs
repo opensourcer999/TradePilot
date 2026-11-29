@@ -243,16 +243,50 @@ fn live_data_shows_vix9d_over_vix_as_the_conditions_compute_it() {
 }
 
 #[test]
+fn without_a_live_tick_the_vix9d_over_vix_ratio_falls_back_to_the_last_close_of_both() {
+    let (mut app, commands) = connected_app();
+    app.request_live_data_once();
+    drain(&commands);
+    assert_eq!(app.vix9d_over_vix_close(), None, "nothing before both have a close");
+    let start = quote(&app, "VIX").requested_at;
+    app.request_unanswered_history(start + QUOTE_ACK_TIMEOUT);
+    let asked: Vec<(i32, String)> = drain(&commands)
+        .iter()
+        .filter_map(|c| if let TwsCommand::RequestDailyBars { req_id, contract } = c { Some((*req_id, contract.symbol.clone())) } else { None })
+        .collect();
+    let req_of = |symbol: &str| asked.iter().find(|(_, s)| s == symbol).map(|(id, _)| *id).unwrap();
+    app.tws_sender.send(TwsEvent::HistoricalBar { req_id: req_of("VIX"), date: "20261113".into(), high: 17.12, low: 17.12, close: 17.12 }).unwrap();
+    app.tws_sender.send(TwsEvent::HistoricalBar { req_id: req_of("VIX9D"), date: "20261113".into(), high: 17.59, low: 17.59, close: 17.59 }).unwrap();
+    app.poll_tws();
+    assert_eq!(app.vix9d_over_vix(), None, "still no live tick: the condition value stays unknown");
+    assert_eq!(
+        app.vix9d_over_vix_close().map(|(r, date)| (r.round_dp(2), date)),
+        Some((Decimal::new(103, 2), "20261113".to_string())),
+        "17.59 / 17.12, from the closes alone, dated as they are"
+    );
+    // A close of VIX9D from a later day than VIX's (one answered a reconnect sooner) is never combined into one ratio.
+    app.tws_sender.send(TwsEvent::HistoricalBar { req_id: req_of("VIX9D"), date: "20261114".into(), high: 18.0, low: 18.0, close: 18.0 }).unwrap();
+    app.poll_tws();
+    assert_eq!(app.vix9d_over_vix_close(), None, "the two closes are not from the same day");
+}
+
+#[test]
 fn a_symbol_without_any_tick_shows_its_last_daily_close_until_a_real_tick_arrives() {
     let (mut app, commands) = connected_app();
     app.request_live_data_once();
     drain(&commands);
+    // SPX: TWS acknowledges the subscription (as it almost always does, right away) but sends no price at all afterwards - a real
+    // session seen on a weekend. The acknowledgement alone must not be mistaken for an answer, or SPX would never get a close to
+    // show at all.
     let spx_id = quote(&app, "SPX").req_id;
     app.tws_sender.send(TwsEvent::MarketDataAck { ticker_id: spx_id }).unwrap();
+    // VIX9D: a real last price arrives - the only one of the three that needs no daily close.
+    let vix9d_id = quote(&app, "VIX9D").req_id;
+    app.tws_sender.send(TwsEvent::TickPrice { ticker_id: vix9d_id, tick_type: TICK_LAST, price: 17.59 }).unwrap();
     app.poll_tws();
-    let start = quote(&app, "VIX9D").requested_at;
+    let start = quote(&app, "VIX").requested_at;
 
-    // Before the timeout nothing is asked; after it, once per unanswered symbol.
+    // Before the timeout nothing is asked; after it, once per symbol that still has no real price.
     app.request_unanswered_history(start + Duration::from_secs(1));
     assert!(drain(&commands).is_empty());
     app.request_unanswered_history(start + QUOTE_ACK_TIMEOUT);
@@ -260,12 +294,16 @@ fn a_symbol_without_any_tick_shows_its_last_daily_close_until_a_real_tick_arrive
         .iter()
         .filter_map(|c| if let TwsCommand::RequestDailyBars { req_id, contract } = c { Some((*req_id, contract.symbol.clone())) } else { None })
         .collect();
-    assert_eq!(asked.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["VIX", "VIX9D"], "SPX was answered");
+    assert_eq!(
+        asked.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
+        ["SPX", "VIX"],
+        "VIX9D already has a real price; being acknowledged alone is not one"
+    );
     app.request_unanswered_history(start + QUOTE_ACK_TIMEOUT * 3);
     assert!(drain(&commands).is_empty(), "asked only once");
 
     // The last bar (they arrive oldest first) is shown as a close, never as a live price.
-    let vix_req = asked.first().map(|(id, _)| *id).unwrap();
+    let vix_req = asked.iter().find(|(_, symbol)| symbol == "VIX").map(|(id, _)| *id).unwrap();
     for (date, close) in [("20261112", 18.0), ("20261113", 19.3)] {
         app.tws_sender.send(TwsEvent::HistoricalBar { req_id: vix_req, date: date.into(), high: close, low: close, close }).unwrap();
     }

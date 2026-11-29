@@ -17,6 +17,10 @@ impl App {
         if !trade.is_open() {
             return;
         }
+        if kind != CloseKind::Mark && self.position_gone(trade) {
+            self.block_close("TWS reports no position left for it - use Mark Closed");
+            return;
+        }
         let leg_count = trade_exit::close_legs(trade).len();
         let suggestion = self.closing_price(trade).and_then(|ask| fix_price(ask, &trade.symbol, leg_count)).filter(|_| kind != CloseKind::Market);
         let price = suggestion.map_or_else(String::new, |p| p.normalize().to_string());
@@ -161,6 +165,9 @@ impl App {
     /// while the trade is being closed. Returns the order id; the order is recorded on the trade as its close order.
     pub(super) fn place_close_order(&mut self, index: usize, limit: Option<Decimal>) -> Result<i32, String> {
         let trade = self.trades_stored.get(index).filter(|t| t.is_open()).cloned().ok_or_else(|| "the trade is not open".to_string())?;
+        if self.position_gone(&trade) {
+            return Err("TWS reports no position left for it - use Mark Closed".to_string());
+        }
         if !self.trading_allowed() {
             return Err("paper-account safety gate not satisfied".to_string());
         }
@@ -268,8 +275,16 @@ impl App {
 
     /// The open trades with what protects them and the buttons to end them by hand.
     /// The buttons of an open trade: the three that close it (the one clicked is returned) and the one that attaches a stop
-    /// and a target (`exits_clicked`).
-    fn close_buttons(&self, ui: &mut egui::Ui, can_attach: bool, exits_clicked: &mut bool, deletable: (bool, bool, &mut Option<bool>)) -> Option<CloseKind> {
+    /// and a target (`exits_clicked`). `locked` (TWS has no position left for it) leaves only "Mark Closed" enabled: an order
+    /// against a position that is not there would do nothing useful, so none is offered (`coding_guideline.md` section 8).
+    fn close_buttons(
+        &self,
+        ui: &mut egui::Ui,
+        can_attach: bool,
+        locked: bool,
+        exits_clicked: &mut bool,
+        deletable: (bool, bool, &mut Option<bool>),
+    ) -> Option<CloseKind> {
         let mut clicked = None;
         let (has_stop, has_target, delete) = deletable;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -282,20 +297,34 @@ impl App {
             if ui.add(crate::widgets::MetalButton::new(self.tr("Mark closed", "Als geschlossen markieren"))).clicked() {
                 clicked = Some(CloseKind::Mark);
             }
-            if ui.add(crate::widgets::MetalButton::new(self.tr("Close at market", "Zum Markt schließen"))).clicked() {
+            let locked_hint = self.tr(
+                "TWS reports no position left for it - only \"Mark Closed\" is offered",
+                "TWS meldet keine Position mehr - nur „Als geschlossen markieren“ steht zur Verfügung",
+            );
+            if ui
+                .add_enabled(!locked, crate::widgets::MetalButton::new(self.tr("Close at market", "Zum Markt schließen")))
+                .on_disabled_hover_text(locked_hint)
+                .clicked()
+            {
                 clicked = Some(CloseKind::Market);
             }
-            if ui.add(crate::widgets::MetalButton::new(self.tr("Close (limit)", "Schließen (Limit)"))).clicked() {
+            if ui
+                .add_enabled(!locked, crate::widgets::MetalButton::new(self.tr("Close (limit)", "Schließen (Limit)")))
+                .on_disabled_hover_text(locked_hint)
+                .clicked()
+            {
                 clicked = Some(CloseKind::Limit);
             }
-            // Greyed out for a trade whose stop and target can neither be attached nor changed here.
-            let hint = if can_attach {
+            // Greyed out for a trade whose stop and target can neither be attached nor changed here, or whose position is gone.
+            let hint = if locked {
+                locked_hint
+            } else if can_attach {
                 self.tr("Attach or change a stop and a profit target in TWS", "Stop und Profit Target in der TWS anhängen oder ändern")
             } else {
                 attach::locked_note(self.german())
             };
             if ui
-                .add_enabled(can_attach, crate::widgets::MetalButton::new(self.tr("Stop / target", "Stop / Ziel")))
+                .add_enabled(can_attach && !locked, crate::widgets::MetalButton::new(self.tr("Stop / target", "Stop / Ziel")))
                 .on_hover_text(hint)
                 .on_disabled_hover_text(hint)
                 .clicked()
@@ -349,8 +378,15 @@ impl App {
                 if let Some((covered, held)) = gap {
                     info = format!("{info} · {} {covered}/{held}", self.tr("stop covers only", "Stop deckt nur"));
                 }
+                // TWS has no position left for it: nothing here can be valued or protected any more, only "Mark Closed" resolves it.
+                let locked = self.position_gone(t);
+                if locked {
+                    info = self
+                        .tr("TWS reports no position left for it - use Mark Closed", "TWS meldet keine Position mehr - als geschlossen markieren")
+                        .to_string();
+                }
                 let close = t.close_order_id.map(|id| format!(" · {} #{id}", self.tr("close order", "Close-Order")));
-                (index, t.label(), format!("{info}{}", close.unwrap_or_default()), protected && gap.is_none())
+                (index, t.label(), format!("{info}{}", close.unwrap_or_default()), protected && gap.is_none() && !locked)
             })
             .collect();
         if rows.is_empty() {
@@ -377,10 +413,11 @@ impl App {
                     ui.label(if selected { text.color(ACCENT_BLUE) } else { text });
                     ui.label(RichText::new(info).color(if *protected { muted_text() } else { STATUS_ERROR }));
                     let mut exits = false;
-                    let can_attach = self.trades_stored.get(*index).is_some_and(|t| attach::editable_exits(t) != (false, false));
+                    let locked = self.trades_stored.get(*index).is_some_and(|t| self.position_gone(t));
+                    let can_attach = !locked && self.trades_stored.get(*index).is_some_and(|t| attach::editable_exits(t) != (false, false));
                     let (no_stop, no_target) = self.trades_stored.get(*index).map_or((true, true), attach::missing_exits);
                     let mut delete = None;
-                    if let Some(kind) = self.close_buttons(ui, can_attach, &mut exits, (!no_stop, !no_target, &mut delete)) {
+                    if let Some(kind) = self.close_buttons(ui, can_attach, locked, &mut exits, (!no_stop, !no_target, &mut delete)) {
                         request = Some((*index, kind));
                     }
                     if exits {

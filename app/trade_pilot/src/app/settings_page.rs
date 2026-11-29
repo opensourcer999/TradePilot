@@ -3,8 +3,8 @@
 
 use super::{
     data_table_rows, framed_card, list_backups, muted_text, nav_item, next_selection, placeholder_color, section_header, setting_row, storage, symbol_combo,
-    text_primary, time_picker, toggle_switch, ui_mode_name, warning_banner_bg, warning_banner_text, white_card, write_backup, App, Color32, Duration, Lang,
-    PathBuf, RichText, SettingsTab, SymbolConfig, TableCell, TableColumn, ACCENT_BLUE, MAINTAIN_CONNECTION_OPTIONS, ORANGE_WARN, STATUS_ERROR, STATUS_OK,
+    text_primary, time_picker, toggle_switch, ui_mode_name, white_card, write_backup, App, Color32, Duration, Lang, PathBuf, PersistedSettings, RichText,
+    SettingsTab, SymbolConfig, TableCell, TableColumn, ACCENT_BLUE, MAINTAIN_CONNECTION_OPTIONS, ORANGE_WARN, STATUS_ERROR, STATUS_OK,
 };
 use eframe::egui;
 
@@ -173,7 +173,7 @@ impl App {
         });
     }
 
-    /// The Broker Setup group: host, port, client id and how the connection is maintained.
+    /// The Broker Setup group: host, port, client id, how the connection is maintained, and the language of the screens.
     fn broker_setup_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Broker Setup", "Broker-Einrichtung"));
@@ -206,10 +206,23 @@ impl App {
                         })
                 });
             });
+            setting_row(ui, self.tr("Language", "Sprache"), "", |ui| {
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(self.settings.lang == Lang::En, "EN").clicked() {
+                        self.settings.lang = Lang::En;
+                    }
+                    if ui.selectable_label(self.settings.lang == Lang::De, "DE").clicked() {
+                        self.settings.lang = Lang::De;
+                    }
+                });
+            });
         });
     }
 
-    /// The Market Time group: the 0-DTE conversion time, the market close and the time zone warning.
+    /// The Market Time group: the 0-DTE conversion time and the market close, both shown and typed in this computer's own
+    /// time zone and converted to/from New York time for storage (`local_time_picker`) - every other reader of these two
+    /// settings (`StopConversion`, `market_close_hour_24`, an imported template's exit-time shift) still gets New York
+    /// time, unchanged.
     fn market_time_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Market Time", "Marktzeit"));
@@ -218,44 +231,54 @@ impl App {
                 // the time cannot be changed.
                 let enabled = self.settings.time_flags.convert_0dte_enabled;
                 ui.add_enabled_ui(enabled, |ui| {
-                    time_picker(
-                        ui,
-                        "convert_0dte_time",
-                        &mut self.settings.convert_0dte_hour,
-                        &mut self.settings.convert_0dte_minute,
-                        &mut self.settings.time_flags.convert_0dte_pm,
-                    );
+                    self.local_time_picker(ui, "convert_0dte_time", |settings| {
+                        (&mut settings.convert_0dte_hour, &mut settings.convert_0dte_minute, &mut settings.time_flags.convert_0dte_pm)
+                    });
                 });
                 ui.add_space(8.0);
                 toggle_switch(ui, &mut self.settings.time_flags.convert_0dte_enabled);
             });
             setting_row(ui, self.tr("Market Close", "Marktschluss"), "", |ui| {
-                time_picker(
-                    ui,
-                    "market_close_time",
-                    &mut self.settings.market_close_hour,
-                    &mut self.settings.market_close_minute,
-                    &mut self.settings.time_flags.market_close_pm,
-                );
-            });
-            let local_offset_hours = f64::from(self.clock.local().offset().local_minus_utc()) / 3600.0;
-            if (local_offset_hours - (-5.0)).abs() > 0.1 && (local_offset_hours - (-4.0)).abs() > 0.1 {
-                ui.add_space(8.0);
-                egui::Frame::none().fill(warning_banner_bg()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(warning_banner_text(), "(i)");
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new(self.tr("Time Zone", "Zeitzone")).strong().color(warning_banner_text()));
-                            ui.label(RichText::new(self.tr(
-                                "Your computer is not on US Eastern time. Both times above are New York time (as the exchange keeps it), not the time of this computer.",
-                                "Dein Computer läuft nicht auf US-Eastern-Zeit. Beide Zeiten oben sind New Yorker Zeit (wie an der Börse), nicht die Zeit dieses Computers.",
-                            )).color(warning_banner_text()));
-                            ui.label(RichText::new(format!("UTC{local_offset_hours:+.0}")).color(warning_banner_text()));
-                        });
-                    });
+                self.local_time_picker(ui, "market_close_time", |settings| {
+                    (&mut settings.market_close_hour, &mut settings.market_close_minute, &mut settings.time_flags.market_close_pm)
                 });
-            }
+            });
         });
+    }
+
+    /// A `time_picker` for a time `pick` names on `self.settings` (New York time, what everything else in the app reads):
+    /// shown and edited in this computer's own time zone instead, converted with `clock::convert_wall_clock` on today's
+    /// date in each zone (so the daylight saving of both New York and here, as it is today, applies) right before showing
+    /// it and right after an "OK" changes it - the stored value itself is New York time at every other moment.
+    fn local_time_picker(&mut self, ui: &mut egui::Ui, id_salt: &str, pick: impl Fn(&mut PersistedSettings) -> (&mut String, &mut String, &mut bool)) {
+        let (ny_hour, ny_minute, ny_pm) = pick(&mut self.settings);
+        let today_ny = self.clock.new_york().date();
+        let local_now = crate::widgets::hour_24(ny_hour, *ny_pm)
+            .zip(ny_minute.parse::<u32>().ok())
+            .and_then(|(h, m)| crate::clock::convert_wall_clock(today_ny, h, m, &chrono_tz::America::New_York, &chrono::Local));
+        let (mut local_hour, mut local_minute, mut local_pm) = match local_now {
+            Some((h24, m)) => {
+                let (h12, pm) = crate::widgets::hour_12(h24);
+                (h12, format!("{m:02}"), pm)
+            }
+            None => (String::new(), String::new(), false),
+        };
+        let before = (local_hour.clone(), local_minute.clone(), local_pm);
+        time_picker(ui, id_salt, &mut local_hour, &mut local_minute, &mut local_pm);
+        if (local_hour.as_str(), local_minute.as_str(), local_pm) == (before.0.as_str(), before.1.as_str(), before.2) {
+            return;
+        }
+        let Some(converted) = crate::widgets::hour_24(&local_hour, local_pm)
+            .zip(local_minute.parse::<u32>().ok())
+            .and_then(|(h, m)| crate::clock::convert_wall_clock(self.clock.local().date_naive(), h, m, &chrono::Local, &chrono_tz::America::New_York))
+        else {
+            return;
+        };
+        let (h12, pm) = crate::widgets::hour_12(converted.0);
+        let (ny_hour, ny_minute, ny_pm) = pick(&mut self.settings);
+        *ny_hour = h12;
+        *ny_minute = format!("{:02}", converted.1);
+        *ny_pm = pm;
     }
 
     /// The News Translation group: the optional address that raises the daily limit of the free translation service.
@@ -276,13 +299,46 @@ impl App {
         });
     }
 
-    /// The Accounts group: the account numbers to ignore.
+    /// The Accounts group: a checkbox per account TWS has ever reported, to leave one out everywhere.
     fn accounts_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Accounts", "Konten"));
-            setting_row(ui, self.tr("Account numbers to ignore", "Zu ignorierende Kontonummern"), "", |ui| {
-                crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.settings.settings_ignore_accounts).desired_width(260.0));
-            });
+            if self.settings.known_accounts.is_empty() {
+                ui.label(
+                    RichText::new(self.tr("Connect to TWS once to see your accounts here.", "Einmal mit der TWS verbinden, um deine Konten hier zu sehen."))
+                        .color(muted_text()),
+                );
+                return;
+            }
+            setting_row(
+                ui,
+                self.tr("Accounts to use", "Zu verwendende Konten"),
+                self.tr(
+                    "Unticked accounts are left out everywhere: the account list of Instant Order and of the schedules.",
+                    "Nicht angehakte Konten erscheinen nirgends: nicht in der Kontoauswahl der Sofortorder, nicht in der der Zeitpläne.",
+                ),
+                |ui| {
+                    ui.vertical(|ui| {
+                        let mut ignored: Vec<String> =
+                            self.settings.settings_ignore_accounts.split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+                        let mut changed = false;
+                        for account in self.settings.known_accounts.clone() {
+                            let mut used = !ignored.contains(&account);
+                            if ui.checkbox(&mut used, &account).changed() {
+                                changed = true;
+                                if used {
+                                    ignored.retain(|a| a != &account);
+                                } else {
+                                    ignored.push(account.clone());
+                                }
+                            }
+                        }
+                        if changed {
+                            self.settings.settings_ignore_accounts = ignored.join(",");
+                        }
+                    });
+                },
+            );
         });
     }
 
@@ -314,7 +370,7 @@ impl App {
         });
     }
 
-    /// The Appearance group: grid font size, mobile grid, UI mode and language.
+    /// The Appearance group: grid font size, mobile grid and UI mode.
     fn appearance_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Appearance", "Darstellung"));
@@ -347,16 +403,6 @@ impl App {
                     });
                 },
             );
-            setting_row(ui, self.tr("Language", "Sprache"), "", |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(self.settings.lang == Lang::En, "EN").clicked() {
-                        self.settings.lang = Lang::En;
-                    }
-                    if ui.selectable_label(self.settings.lang == Lang::De, "DE").clicked() {
-                        self.settings.lang = Lang::De;
-                    }
-                });
-            });
         });
     }
 
@@ -637,8 +683,8 @@ impl App {
                 ui,
                 self.tr("Amount", "Betrag"),
                 self.tr(
-                    "If provided, this amount is used for all PctOfNetLiq allocation calculations.",
-                    "Falls angegeben, wird dieser Betrag f\u{fc}r alle PctOfNetLiq-Berechnungen verwendet.",
+                    "The account value TradePilot uses for a schedule sized as a percent of the account, instead of the value TWS reports. 0 or empty: use what TWS reports.",
+                    "Der Kontowert, den TradePilot f\u{fc}r einen Zeitplan verwendet, der als Prozentsatz des Kontos bemessen ist, statt des von der TWS gemeldeten Werts. 0 oder leer: den von der TWS gemeldeten Wert verwenden.",
                 ),
                 |ui| {
                     crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.settings.net_liquidity_override).desired_width(100.0));
@@ -1001,6 +1047,17 @@ impl App {
             setting_row(ui, self.tr("Max. new orders per minute", "Max. neue Orders pro Minute"), "", |ui| {
                 crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.settings.risk_max_orders_per_minute).desired_width(80.0));
             });
+            setting_row(
+                ui,
+                self.tr("Max. contracts per order (live account)", "Max. Kontrakte je Order (Live-Konto)"),
+                self.tr(
+                    "The hard cap for a live account, regardless of the limit above; a paper account is not affected.",
+                    "Die feste Obergrenze für ein Live-Konto, unabhängig von der Grenze oben; ein Paper-Konto ist davon nicht betroffen.",
+                ),
+                |ui| {
+                    crate::widgets::metal_slider(ui, &mut self.settings.risk_max_contracts_live, 1..=10);
+                },
+            );
         });
     }
 

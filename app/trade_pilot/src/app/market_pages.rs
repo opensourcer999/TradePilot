@@ -1,9 +1,10 @@
 //! The pages Live Data and Quotes: the index quotes and the quote rows with their toolbar.
 
 use super::{
-    card_bg, format_date, format_delta, format_strike, header_text, muted_text, navy_bar, App, ChainSymbol, Color32, OptionContract, RichText, Session,
+    card_bg, dec, format_date, format_delta, format_strike, header_text, muted_text, navy_bar, App, ChainSymbol, Color32, Decimal, OptionContract, RichText,
+    Session,
 };
-use super::{mask_account, TwsCommand, GREEN_TXT, ORANGE_WARN, RED};
+use super::{dte_text, mask_account, TwsCommand, GREEN_TXT, ORANGE_WARN, RED};
 use crate::widgets::{PlasticRows, TableCell, TableColumn};
 use eframe::egui;
 
@@ -23,19 +24,25 @@ impl App {
                 ui.label("");
                 // English-only column headers for this grid;
                 // not run through `self.tr` since there's no verified German translation for them.
-                for h in ["Price", "Updated", "Change", "Intraday Move", "Today's Open", "Yesterday's Close", "Gap", "EM Low", "EM High"] {
+                for h in ["Price", "Updated", "Change", "Intraday Move", "Today's Open", "Last Close", "Gap", "EM Low", "EM High"] {
                     ui.label(RichText::new(h).strong().color(Color32::WHITE));
                 }
                 ui.end_row();
                 for quote in &self.quotes {
                     plastic.row(ui, false);
                     ui.strong(&quote.label);
-                    ui.monospace(quote.last.or(quote.history.as_ref().map(|(close, _)| *close)).map_or_else(|| "-".to_string(), |v| format!("{v:.2}")));
+                    // Never the close of a daily bar: that is yesterday's price (`reference_close`, the "Last Close" column
+                    // below), not today's, and showing it here would look like a live quote.
+                    ui.monospace(quote.last.map_or_else(|| "-".to_string(), |v| format!("{v:.2}")));
                     ui.label(
                         quote
                             .last_update
                             .clone()
-                            .or_else(|| quote.history.as_ref().map(|(_, date)| format!("{} {}", self.tr("Close", "Schluss"), format_date(date))))
+                            .or_else(|| {
+                                quote.history.as_ref().map(|(_, date)| {
+                                    format!("{} ({} {})", self.tr("No live quote", "Kein Live-Kurs"), self.tr("close", "Schluss"), format_date(date))
+                                })
+                            })
                             .unwrap_or_else(|| "-".to_string()),
                     );
                     for (current, base) in [(quote.last, quote.reference_close()), (quote.last, quote.open)] {
@@ -120,7 +127,7 @@ impl App {
                     TableCell::new(&p.account),
                     TableCell::new(&p.symbol),
                     TableCell::new(contract_text(p)),
-                    TableCell::new(days_to_expiry(&p.expiry, &today).map_or_else(|| "-".to_string(), |days| days.to_string())),
+                    TableCell::new(dte_text(&p.expiry, &today)),
                     TableCell::new(format!("{}", p.quantity)),
                     TableCell { text: u.quantity.normalize().to_string(), color: Some(ORANGE_WARN), strong: true, ..TableCell::default() },
                     TableCell::new(p.average_cost.map_or_else(|| "-".to_string(), |cost| format!("{cost:.2}"))),
@@ -274,32 +281,75 @@ impl App {
         self.condition_snapshot().value_with(crate::condition::Input::Vix9dOverVix, 1)
     }
 
-    /// The line under the index quotes with the ratio of VIX9D to VIX and what it says: below 1 the next nine days are expected
-    /// calmer than the next thirty (the usual shape), above 1 the curve is inverted (short-term stress) and the ratio turns orange.
+    /// The ratio of VIX9D's last close to VIX's, with the date (`yyyyMMdd`) both share: the daily bar before today
+    /// (`QuoteRow::history`, never today's still-forming one - the same fallback the Live Data table's "Last Close" column
+    /// uses). `None` unless both give a close dated before today and on the same day.
+    pub(super) fn vix9d_over_vix_close(&self) -> Option<(Decimal, String)> {
+        let today = self.clock.new_york_today();
+        let close_of = |label: &str| -> Option<(Decimal, String)> {
+            let (close, date) = self.quotes.iter().find(|q| q.label == label)?.history.clone()?;
+            if date >= today {
+                return None;
+            }
+            Some((dec(close)?, date))
+        };
+        let (vix9d, date) = close_of("VIX9D")?;
+        let (vix, vix_date) = close_of("VIX")?;
+        if date != vix_date || vix.is_zero() {
+            return None;
+        }
+        Some((vix9d.checked_div(vix)?, date))
+    }
+
+    /// The line under the index quotes with the ratio of VIX9D to VIX and what it says: below 0.95 the usual shape (the next
+    /// nine days expected calmer than the next thirty), 0.95 to 1 close to flat, above 1 the curve is inverted (short-term
+    /// stress). Live quotes are used while the market has them; without any, the last close of both stands in instead, marked
+    /// as such.
     fn vix_term_ratio_line(&self, ui: &mut egui::Ui) {
-        let ratio = self.vix9d_over_vix();
-        let inverted = ratio.is_some_and(|r| r > rust_decimal::Decimal::ONE);
-        let (value, note) = match ratio {
-            Some(r) => (
-                format!("{:.2}", r.round_dp(2)),
-                if inverted {
-                    self.tr(
-                        "inverted: the next 9 days are expected more volatile than the next 30",
-                        "invertiert: die nächsten 9 Tage werden unruhiger erwartet als die nächsten 30",
+        let live = self.vix9d_over_vix();
+        let close = (live.is_none()).then(|| self.vix9d_over_vix_close()).flatten();
+        let close_date = close.as_ref().map(|(_, date)| format_date(date));
+        let ratio = live.or(close.map(|(ratio, _)| ratio));
+        let (value, note, color) = match ratio {
+            Some(r) => {
+                let state = if r > Decimal::ONE {
+                    (
+                        self.tr(
+                            "inverted: the next 9 days are expected more volatile than the next 30",
+                            "invertiert: die nächsten 9 Tage werden unruhiger erwartet als die nächsten 30",
+                        ),
+                        crate::theme::RED,
+                    )
+                } else if r >= Decimal::new(95, 2) {
+                    (
+                        self.tr("close to flat: no clear expectation either way", "nahe ausgeglichen: keine klare Erwartung in eine Richtung"),
+                        crate::theme::ORANGE_WARN,
                     )
                 } else {
-                    self.tr(
-                        "normal: the next 9 days are expected calmer than the next 30",
-                        "normal: die nächsten 9 Tage werden ruhiger erwartet als die nächsten 30",
+                    (
+                        self.tr(
+                            "normal: the next 9 days are expected calmer than the next 30",
+                            "normal: die nächsten 9 Tage werden ruhiger erwartet als die nächsten 30",
+                        ),
+                        crate::theme::GREEN_TXT,
                     )
-                },
+                };
+                let note = if let Some(date) = &close_date {
+                    format!("{} ({}: {date})", state.0, self.tr("from the last close", "aus dem letzten Schlusskurs"))
+                } else {
+                    state.0.to_string()
+                };
+                (format!("{:.2}", r.round_dp(2)), note, state.1)
+            }
+            None => (
+                "-".to_string(),
+                self.tr("needs VIX and VIX9D, live or their last close", "braucht VIX und VIX9D, live oder deren letzten Schlusskurs").to_string(),
+                crate::theme::text_primary(),
             ),
-            None => ("-".to_string(), self.tr("needs live quotes of VIX and VIX9D", "braucht Live-Kurse von VIX und VIX9D")),
         };
         ui.horizontal(|ui| {
             ui.strong("VIX9D / VIX");
             ui.add_space(6.0);
-            let color = if inverted { crate::theme::ORANGE_WARN } else { crate::theme::text_primary() };
             ui.label(RichText::new(value).monospace().strong().size(15.0).color(color));
             ui.add_space(6.0);
             ui.label(RichText::new(note).color(muted_text()));
@@ -438,13 +488,6 @@ fn contract_text(position: &broker::Position) -> String {
     }
 }
 
-/// The calendar days from `today` to `expiry` (both yyyyMMdd), counted like the DTE of the option chain; `None` when one of them
-/// cannot be read (a stock has no expiry).
-fn days_to_expiry(expiry: &str, today: &str) -> Option<i64> {
-    let parse = |day: &str| chrono::NaiveDate::parse_from_str(day.trim(), "%Y%m%d").ok();
-    Some((parse(expiry)? - parse(today)?).num_days())
-}
-
 /// Whether a portfolio row of TWS agrees with the position TWS reported for the same contract: the same quantity and, when both
 /// carry one, the same average cost. Both come from TWS, so a difference means the app did not read the message where its values are.
 fn portfolio_matches(position: &broker::Position, row: &broker::PortfolioRow) -> bool {
@@ -455,14 +498,7 @@ fn portfolio_matches(position: &broker::Position, row: &broker::PortfolioRow) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{days_to_expiry, portfolio_matches};
-
-    #[test]
-    fn days_to_expiry_counts_calendar_days() {
-        assert_eq!(days_to_expiry("20261127", "20261127"), Some(0), "expires today");
-        assert_eq!(days_to_expiry("20261130", "20261127"), Some(3), "over the weekend");
-        assert_eq!(days_to_expiry("", "20261127"), None, "a stock");
-    }
+    use super::portfolio_matches;
 
     fn position(quantity: f64, average_cost: Option<f64>) -> broker::Position {
         broker::Position {

@@ -46,12 +46,6 @@ pub fn muted_text() -> Color32 {
         Color32::from_rgb(0xe8, 0xe4, 0xde)
     }
 }
-pub fn warning_banner_bg() -> Color32 {
-    Color32::from_rgb(0x3a, 0x1f, 0x1f)
-}
-pub fn warning_banner_text() -> Color32 {
-    Color32::from_rgb(0xf3, 0xc9, 0xc9)
-}
 /// A subtle, friendly (not alarming) red used only for page headings while connected to a
 /// paper-trading account, as a passive reminder of the account mode - not a loud warning color.
 pub fn paper_heading_color() -> Color32 {
