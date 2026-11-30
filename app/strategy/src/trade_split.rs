@@ -248,6 +248,7 @@ mod tests {
             qty: 2,
             multiplier: 100,
             price_open: d("3.00"),
+            underlying_price_open: None,
             delta: 1.5,
             short_put: Some(leg(1, "5900")),
             long_put: Some(leg(2, "5890")),

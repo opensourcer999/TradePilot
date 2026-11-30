@@ -3174,6 +3174,7 @@ impl App {
                     strikes: t.strikes.clone(),
                     qty: t.qty.to_string(),
                     open: if t.entry_unknown { "?".to_string() } else { money(price_open) },
+                    underlying_open: money(t.underlying_price_open),
                     stop: money(t.stop_now()),
                     stop_note: crate::reconcile::stop_coverage(t, &self.exit_coverage.remaining).map(|(covered, held)| {
                         format!(

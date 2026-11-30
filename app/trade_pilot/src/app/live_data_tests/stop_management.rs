@@ -460,6 +460,46 @@ fn on_the_expiration_day_from_the_set_time_the_stop_buys_back_the_short_only() {
     assert_eq!(app.trades_stored.last().unwrap().adjustments.as_ref().unwrap().legs, [(100, 1, false)]);
 }
 
+/// Stop and target share an OCA group, so TWS cancels the target too once the conversion's cancel of the stop reaches it - seen in a
+/// real session. `TradePilot` keeps the target on record before cancelling the stop, so once both have ended the target is placed
+/// again, joining the group of the stop the conversion placed in its stead (not a fresh group of its own, which would leave the two
+/// unable to protect each other again).
+#[test]
+fn the_target_tws_cancels_with_the_converted_stop_is_placed_again_joining_the_new_stops_group() {
+    let (mut app, commands) = put_spread_with_a_vertical_stop();
+    app.settings.time_flags.convert_0dte_enabled = true;
+    app.settings.convert_0dte_hour = "3".into();
+    app.settings.convert_0dte_minute = "00".into();
+    app.settings.time_flags.convert_0dte_pm = true;
+    let stop = app.trades_stored.last().unwrap().stop_order_id.unwrap();
+    let target = app.trades_stored.last().unwrap().profit_order_id.unwrap();
+
+    at_new_york(&mut app, 15, 0, 0);
+    look(&mut app);
+    assert_eq!(cancelled_orders(&drain(&commands)), [stop]);
+    assert_eq!(app.watch.kept_exits.len(), 1, "the target is kept before TWS confirms anything");
+    assert_eq!(app.watch.kept_exits[0].orders, vec![target]);
+
+    cancelled(&mut app, stop);
+    let placed = sent_orders(&drain(&commands));
+    assert_eq!(placed.len(), 1, "the adjusted stop alone so far: {}", describe(&placed));
+    let new_stop = app.trades_stored.last().unwrap().stop_order_id.unwrap();
+    let group = app.trades_stored.last().unwrap().oca_group.clone().unwrap();
+    assert_eq!(placed[0].2.oca_group, group, "the new stop keeps the trade's OCA group");
+
+    // TWS cancels the target too, with the old stop (same OCA group): placed again at the group the new stop is in now.
+    cancelled(&mut app, target);
+    let placed = sent_orders(&drain(&commands));
+    assert_eq!(placed.len(), 1, "{}", describe(&placed));
+    let (new_target, contract, order) = &placed[0];
+    assert_eq!(order.order_type, "LMT");
+    assert_eq!(order.oca_group, group, "joins the replaced stop's group, not a fresh one");
+    assert_eq!(legs_of(contract), ["101", "100"], "closes the whole spread, as a target always does");
+    let trade = app.trades_stored.last().unwrap();
+    assert_eq!((trade.profit_order_id, trade.stop_order_id), (Some(*new_target), Some(new_stop)));
+    assert!(app.watch.kept_exits.is_empty());
+}
+
 #[test]
 fn a_trade_far_enough_beyond_its_stop_for_the_wait_is_closed_at_market() {
     let (mut app, commands) = app_with_a_sent_template_order(true);

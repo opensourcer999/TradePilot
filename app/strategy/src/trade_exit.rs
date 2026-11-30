@@ -1250,6 +1250,7 @@ mod tests {
             qty: 2,
             multiplier: 100,
             price_open: rust_decimal::Decimal::from_str_exact("3").unwrap(),
+            underlying_price_open: None,
             delta: 0.0,
             short_put: leg(2, "6600"),
             long_put: leg(1, "6590"),

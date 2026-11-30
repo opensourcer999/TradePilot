@@ -1,0 +1,25 @@
+# cargo-audit (coding_guideline.md Abschnitt 14): prueft Cargo.lock gegen die RustSec-Advisory-DB.
+# Run from the app folder: `cargo audit`.
+#
+# Alle Einträge unten sind reine "unmaintained"-Hinweise (keine Sicherheitslücke, kein Yanked-Release).
+# cargo audit beendet sich damit schon heute mit "N allowed warnings found" (Exit 0); die ignore-Liste
+# dokumentiert, dass jede ID geprüft wurde, und verhindert einen späteren CI-Abbruch, falls jemand
+# `-D warnings` oder `-D unmaintained` ergänzt. Siehe auch deny.toml [advisories] fuer chrono/chrono-tz
+# (dort direkte Abhaengigkeiten, hier zusaetzlich die transitiven Crates derselben Prüfung).
+[advisories]
+ignore = [
+    # chrono: direkte Abhaengigkeit (strategy, trade_pilot), kein Nachfolger mit gleicher API im Einsatz.
+    "RUSTSEC-2026-0543",
+    # chrono-tz: direkte Abhaengigkeit (trade_pilot), haengt an chrono.
+    "RUSTSEC-2026-0555",
+    # paste: transitiv ueber metal (Apple-Metal-Bindings, nur macOS/iOS-Grafikbackend von wgpu/egui).
+    "RUSTSEC-2024-0436",
+    # ttf-parser: transitiv ueber owned_ttf_parser -> ab_glyph -> epaint -> egui (Font-Rendering).
+    "RUSTSEC-2026-0192",
+    # zbus_names: transitiv ueber rfd -> ashpd -> zbus (Linux-Desktop-Portal fuer native Dateidialoge).
+    "RUSTSEC-2026-0371",
+    # zvariant: gleiche Kette wie zbus_names.
+    "RUSTSEC-2026-0370",
+    # zvariant_derive: gleiche Kette wie zbus_names.
+    "RUSTSEC-2026-0372",
+]

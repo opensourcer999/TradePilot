@@ -103,7 +103,9 @@ fn main() -> eframe::Result<()> {
     // 12 + 200 = 686px) inside a 320px fixed sidebar and a 20px CentralPanel margin on each side;
     // below ~1100px window width that row has nowhere to shrink and overflows the window, as
     // confirmed by testing at 1000px. A minimum window size prevents resizing into that broken
-    // state instead of silently clipping content.
+    // state instead of silently clipping content. Tables are not why this floor is here: every
+    // one of them drops columns that would get too narrow to read, on its own, at any width
+    // (`table_core`).
     let icon = image::load_from_memory(include_bytes!("../assets/icon.png")).map_err(|error| eframe::Error::AppCreation(Box::new(error)))?.into_rgba8();
     let (width, height) = icon.dimensions();
     let mut viewport = egui::ViewportBuilder::default()

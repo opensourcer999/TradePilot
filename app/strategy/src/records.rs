@@ -48,6 +48,11 @@ pub struct StoredTrade {
     pub multiplier: u32,
     /// `PriceOpen` per contract: positive = credit, negative = debit.
     pub price_open: rust_decimal::Decimal,
+    /// The underlying's live price when the trade was entered (a template or Instant Order fill); `None` for a trade
+    /// rebuilt from executions, taken over from positions, or stored before this was tracked - never guessed after
+    /// the fact.
+    #[serde(default)]
+    pub underlying_price_open: Option<rust_decimal::Decimal>,
     /// `Trade.Delta` at entry (a greek, not money).
     pub delta: f64,
     /// The options the trade holds (missing in files written before V0.97).

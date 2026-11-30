@@ -335,6 +335,7 @@ impl App {
         };
         let now = self.clock.local();
         let price_open = sent.entry.price_open(avg);
+        let underlying_price_open = self.underlying_price(&sent.entry.symbol).and_then(dec);
         let origin = self.entry_origin(run_id, order_id, &sent.template);
         let mut stored = Vec::new();
         for planned in &sent.entry.trades {
@@ -350,6 +351,7 @@ impl App {
                 qty: share_of_qty(planned.qty, filled_qty, entry_qty),
                 multiplier: 100,
                 price_open: price.normalize(),
+                underlying_price_open,
                 delta: planned.delta,
                 short_put: to_stored_leg(planned.legs.short_put.as_ref()),
                 long_put: to_stored_leg(planned.legs.long_put.as_ref()),
@@ -619,6 +621,7 @@ impl App {
                 record: if stop { None } else { trade.adjustments.clone() },
                 orders: kept_orders,
                 deleted: ids.clone(),
+                rejoin: false,
                 at: self.clock.instant(),
             });
         }
@@ -644,9 +647,10 @@ impl App {
         true
     }
 
-    /// Places the kept exits again whose orders and deleted orders have all ended (`KeptExit`): at their price, in an OCA group of
-    /// their own. A kept exit whose orders TWS left working is dropped after `KEPT_EXIT_WAIT`; so is one of a trade that is no longer
-    /// open. A stop that cannot be placed again is a warning and a missing-stop mail.
+    /// Places the kept exits again whose orders and deleted orders have all ended (`KeptExit`): at their price, in a fresh OCA group
+    /// of their own, or in the trade's current one when `rejoin` says there is something on the trade it still belongs with (a stop a
+    /// conversion just replaced, say). A kept exit whose orders TWS left working is dropped after `KEPT_EXIT_WAIT`; so is one of a
+    /// trade that is no longer open. A stop that cannot be placed again is a warning and a missing-stop mail.
     pub(super) fn place_kept_exits(&mut self) {
         let now = self.clock.instant();
         for kept in self.watch.kept_exits.clone() {
@@ -682,8 +686,9 @@ impl App {
             let legs = trade_exit::close_legs(&trade);
             let placed = match (trade_exit::exit_contract(&trade, &legs), self.next_order_id, self.tws_cmd_sender.is_some()) {
                 (Some(contract), Some(first_id), true) => {
-                    // A group of its own: the old one is the group TWS just cancelled.
-                    let fresh = StoredTrade { oca_group: None, ..trade.clone() };
+                    // A group of its own, unless `rejoin` says to join the trade's current one (its old group was the one TWS just
+                    // cancelled; a stop placed again since then started a new one, or kept the old name, and this exit joins that).
+                    let fresh = if kept.rejoin { trade.clone() } else { StoredTrade { oca_group: None, ..trade.clone() } };
                     let (stop, target) = if kept.stop { (Some(kept.price), None) } else { (None, Some(kept.price)) };
                     self.log(&format!("Placing the {what} of {label} again at {} after the other exit was deleted", kept.price.normalize()));
                     self.place_attached_exits(index, &fresh, contract, stop, target, first_id, legs.as_slice());
@@ -1755,6 +1760,7 @@ pub(super) fn instant_option_trade(
     avg: Decimal,
     con_id: i32,
     now: chrono::DateTime<chrono::Local>,
+    underlying_price_open: Option<Decimal>,
 ) -> Option<StoredTrade> {
     if contract.sec_type != "OPT" {
         return None;
@@ -1786,6 +1792,7 @@ pub(super) fn instant_option_trade(
         qty,
         multiplier: contract.multiplier.trim().parse().ok().filter(|m| *m > 0).unwrap_or(100),
         price_open: price_open.normalize(),
+        underlying_price_open,
         delta: 0.0,
         short_put: None,
         long_put: None,
@@ -1876,7 +1883,8 @@ impl App {
                     && (c.strike - contract.strike).abs() < 1e-9
             })
             .map_or(0, |c| c.con_id);
-        let Some(trade) = instant_option_trade(&contract, &order, order_id, avg, con_id, self.clock.local()) else {
+        let underlying_price_open = self.underlying_price(&contract.symbol).and_then(dec);
+        let Some(trade) = instant_option_trade(&contract, &order, order_id, avg, con_id, self.clock.local(), underlying_price_open) else {
             return;
         };
         self.log(&format!("Trade opened: {} x{} @ {} (instant order {order_id})", trade.label(), trade.qty, trade.price_open));

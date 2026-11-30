@@ -293,11 +293,11 @@ fn instant_orders_that_are_no_single_options_are_not_recorded() {
     let option =
         IbContract { symbol: "SPX".into(), sec_type: "OPT".into(), right: "P".into(), strike: 7400.0, multiplier: "100".into(), ..IbContract::default() };
     let order = |action: &str, quantity: f64| IbOrder { action: action.into(), total_quantity: quantity, ..IbOrder::default() };
-    assert!(orders::instant_option_trade(&option, &order("SELL", 1.0), 1, avg, 0, now).is_some());
-    assert!(orders::instant_option_trade(&IbContract { sec_type: "STK".into(), ..option.clone() }, &order("SELL", 1.0), 1, avg, 0, now).is_none());
-    assert!(orders::instant_option_trade(&option, &order("HOLD", 1.0), 1, avg, 0, now).is_none());
-    assert!(orders::instant_option_trade(&option, &order("SELL", 0.0), 1, avg, 0, now).is_none());
-    assert!(orders::instant_option_trade(&IbContract { right: String::new(), ..option }, &order("SELL", 1.0), 1, avg, 0, now).is_none());
+    assert!(orders::instant_option_trade(&option, &order("SELL", 1.0), 1, avg, 0, now, None).is_some());
+    assert!(orders::instant_option_trade(&IbContract { sec_type: "STK".into(), ..option.clone() }, &order("SELL", 1.0), 1, avg, 0, now, None).is_none());
+    assert!(orders::instant_option_trade(&option, &order("HOLD", 1.0), 1, avg, 0, now, None).is_none());
+    assert!(orders::instant_option_trade(&option, &order("SELL", 0.0), 1, avg, 0, now, None).is_none());
+    assert!(orders::instant_option_trade(&IbContract { right: String::new(), ..option }, &order("SELL", 1.0), 1, avg, 0, now, None).is_none());
 }
 
 #[test]

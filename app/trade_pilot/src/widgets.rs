@@ -738,7 +738,11 @@ pub fn set_compact_grid(on: bool) {
     COMPACT_GRID.store(on, Ordering::Relaxed);
 }
 
-/// The columns (by index) a compact table shows in `room` points: all of them while each gets at least `min_width` after the
+/// The floor under a column's rendered width in a normal (non-compact) table; below this its text has no room at all,
+/// so `width()` holds a column to at least this many points even when its weighted share is less.
+const COLUMN_WIDTH_FLOOR: f32 = 24.0;
+
+/// The columns (by index) a table shows in `room` points: all of them while each gets at least `min_width` after the
 /// `spacing` between them; else columns are left out from the second to last one backwards, so the first column (what the row is) and
 /// the last one (usually its result) stay. At least those two are shown.
 fn visible_columns(weights: &[f32], room: f32, min_width: f32, spacing: f32) -> Vec<usize> {
@@ -1016,15 +1020,19 @@ fn table_core(
     let (header_height, row_height, spacing_x) = if compact { (font * 1.5, font * 1.6, 6.0) } else { (font * 1.9, font * 2.0, 12.0) };
     let mark_width = if selectable { font * 1.2 + spacing_x } else { 0.0 };
     let room = (ui.available_width() - mark_width - 4.0 - 2.0 * TABLE_INSET).max(0.0);
-    // A compact table leaves out the columns that would get too narrow to read, so it never needs more than the width there is.
+    // Every table leaves out the columns that would get too narrow to read, so it never needs more than the width there is.
+    // "Mobile Friendly Grid" drops columns early, at the same `font * 3.5` a reader still needs to make out the text; a
+    // normal table only has to drop columns once its 24pt-per-column floor (`width` below) would no longer fit `room` -
+    // below that point the floor would inflate the table past its own card into whatever sits beside or below it.
+    let min_width = if compact { font * 3.5 } else { COLUMN_WIDTH_FLOOR + 10.0 };
     let all_weights: Vec<f32> = columns.iter().map(|c| c.weight).collect();
-    let shown: Vec<usize> = if compact { visible_columns(&all_weights, room, font * 3.5, spacing_x) } else { (0..columns.len()).collect() };
+    let shown: Vec<usize> = visible_columns(&all_weights, room, min_width, spacing_x);
     let columns: Vec<TableColumn> = shown.iter().filter_map(|i| columns.get(*i).cloned()).collect();
     let rows: Vec<Vec<TableCell>> = rows.iter().map(|row| shown.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
     let (columns, rows) = (columns.as_slice(), rows.as_slice());
     let usable = (room - spacing_x * (columns.len().to_f32().unwrap_or(0.0) - 1.0)).max(0.0);
     let unit = usable / columns.iter().map(|c| c.weight).sum::<f32>().max(0.1);
-    let width = |i: usize| columns.get(i).map_or(40.0, |c| (c.weight * unit).max(24.0));
+    let width = |i: usize| columns.get(i).map_or(40.0, |c| (c.weight * unit).max(COLUMN_WIDTH_FLOOR));
     let mut plastic = PlasticRows::default();
     // The text keeps a little distance from the ends of the strips.
     let grid = egui::Frame::none()
@@ -1150,6 +1158,8 @@ pub struct TradeRowView {
     pub strikes: String,
     pub qty: String,
     pub open: String,
+    /// The underlying's price when the trade was entered (`-` for a trade this was never captured for).
+    pub underlying_open: String,
     /// The stop and the profit target as they stand (`-` where there is none).
     pub stop: String,
     pub target: String,
@@ -1167,11 +1177,12 @@ pub struct TradeRowView {
 }
 
 /// The Dashboard's list of the trades this app opened today, with live bid, mid, ask and profit.
-/// `titles` are the thirteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Stop, Target, Bid, Mid, Ask, P/L).
+/// `titles` are the fourteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Underlying Open, Stop,
+/// Target, Bid, Mid, Ask, P/L).
 /// The list of today's trades. The result holds the stored indexes of the trades clicked and double-clicked in this
 /// frame (see `next_selection`). `selected` is shown with a tick.
-pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 13], selected: Option<usize>) -> RowClicks {
-    let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 14], selected: Option<usize>) -> RowClicks {
+    let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
     let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (title, weight))| TableColumn::new(*title, weight, i >= 4)).collect();
     let cells: Vec<Vec<TableCell>> = rows
         .iter()
@@ -1193,6 +1204,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 13],
                 plain(&r.dte),
                 plain(&r.qty),
                 plain(&r.open),
+                plain(&r.underlying_open),
                 match &r.stop_note {
                     Some(note) => {
                         TableCell { text: format!("{} !", r.stop), color: Some(ORANGE_WARN), strong: true, hover: Some(note.clone()), ..TableCell::default() }
@@ -1210,7 +1222,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 13],
     let position = selected.and_then(|index| rows.iter().position(|r| r.index == index));
     // Only an open trade can be selected (its buttons are under the list); a closed one has nothing to act on.
     let locked: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.status != crate::trade_summary::TradeStatus::Open.as_str()).map(|(i, _)| i).collect();
-    let keys = ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "stop", "target", "bid", "mid", "ask", "profit"];
+    let keys = ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "stop", "target", "bid", "mid", "ask", "profit"];
     let clicks = arranged_table(ui, "trade_table", &keys, &columns, &cells, Some(RowSelection { selected: position, ticked: &[], locked: &locked }));
     let index_of = |row: Option<usize>| row.and_then(|row| rows.get(row)).map(|r| r.index);
     RowClicks { clicked: index_of(clicks.clicked), double_clicked: index_of(clicks.double_clicked) }

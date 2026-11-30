@@ -180,6 +180,7 @@ impl App {
                     "DTE",
                     self.tr("Qty", "Menge"),
                     self.tr("Open", "Einstieg"),
+                    self.tr("Underlying", "Basiswert"),
                     self.tr("Stop", "Stop"),
                     self.tr("Target", "Ziel"),
                     "Bid",

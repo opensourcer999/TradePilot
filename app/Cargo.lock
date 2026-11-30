@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "trade_pilot"
-version = "0.9.0"
+version = "0.9.4"
 dependencies = [
  "broker",
  "chrono",

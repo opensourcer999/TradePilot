@@ -17,7 +17,7 @@ use std::time::Duration;
 const DB_FILE_NAME: &str = "tradepilot.db";
 
 /// The columns of the `trades` table, in the order `trade_values` and `trade_from_row` use.
-const TRADE_COLUMNS: [&str; 40] = [
+const TRADE_COLUMNS: [&str; 41] = [
     "day",
     "opened",
     "account",
@@ -57,6 +57,7 @@ const TRADE_COLUMNS: [&str; 40] = [
     "profit_cancel",
     "origin",
     "custom_legs",
+    "underlying_price_open",
     "id",
 ];
 
@@ -94,7 +95,8 @@ CREATE TABLE IF NOT EXISTS trades (
     timed_exit TEXT,
     profit_cancel TEXT,
     origin TEXT,
-    custom_legs TEXT
+    custom_legs TEXT,
+    underlying_price_open TEXT
 );
 CREATE INDEX IF NOT EXISTS trades_day ON trades (day);
 CREATE INDEX IF NOT EXISTS trades_status ON trades (status);
@@ -167,6 +169,7 @@ fn add_missing_columns(connection: &Connection) -> io::Result<()> {
         ("profit_cancel", "TEXT"),
         ("origin", "TEXT"),
         ("custom_legs", "TEXT"),
+        ("underlying_price_open", "TEXT"),
     ] {
         if !names.iter().any(|name| name == column) {
             connection.execute(&format!("ALTER TABLE trades ADD COLUMN {column} {kind}"), []).map_err(io_error)?;
@@ -295,6 +298,7 @@ fn trade_values(t: &StoredTrade) -> Vec<Value> {
         opt_text(t.profit_cancel.as_ref()),
         opt_text(t.origin.as_ref().and_then(|origin| serde_json::to_string(origin).ok()).as_ref()),
         opt_text(t.custom_legs.as_ref().and_then(|legs| serde_json::to_string(legs).ok()).as_ref()),
+        opt_decimal(t.underlying_price_open),
     ]
 }
 
@@ -340,6 +344,7 @@ fn trade_from_row(row: &Row<'_>) -> rusqlite::Result<StoredTrade> {
         profit_cancel: row.get(36)?,
         origin: row.get::<_, Option<String>>(37)?.and_then(|text| serde_json::from_str(&text).ok()),
         custom_legs: row.get::<_, Option<String>>(38)?.and_then(|text| serde_json::from_str(&text).ok()),
+        underlying_price_open: opt_decimal_at(row, 39)?,
     })
 }
 
@@ -505,6 +510,7 @@ mod tests {
             qty: 2,
             multiplier: 100,
             price_open: rust_decimal::Decimal::from_str_exact("1.15").unwrap(),
+            underlying_price_open: Some(rust_decimal::Decimal::from_str_exact("6680.50").unwrap()),
             delta: 4.5,
             short_put: Some(StoredLeg { con_id: 11, strike: "6650".into() }),
             long_put: Some(StoredLeg { con_id: 12, strike: "6640".into() }),
@@ -607,9 +613,10 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = db_path(&dir);
         // The table as it was before the stop-limit order, the profit-target levels, the stop
-        // adjustments, the stored OCA group, the strategy, the timed exit and the profit-target cancel time: without their seven columns.
+        // adjustments, the stored OCA group, the strategy, the timed exit, the profit-target cancel time, the custom legs and
+        // the underlying's price at entry: without their nine columns.
         let old_schema = SCHEMA.replace(
-            "entry_unknown INTEGER NOT NULL DEFAULT 0,\n    stop_limit_order_id INTEGER,\n    exit_levels TEXT,\n    adjustments TEXT,\n    oca_group TEXT,\n    strategy TEXT NOT NULL DEFAULT '',\n    timed_exit TEXT,\n    profit_cancel TEXT,\n    origin TEXT,\n    custom_legs TEXT\n);",
+            "entry_unknown INTEGER NOT NULL DEFAULT 0,\n    stop_limit_order_id INTEGER,\n    exit_levels TEXT,\n    adjustments TEXT,\n    oca_group TEXT,\n    strategy TEXT NOT NULL DEFAULT '',\n    timed_exit TEXT,\n    profit_cancel TEXT,\n    origin TEXT,\n    custom_legs TEXT,\n    underlying_price_open TEXT\n);",
             "entry_unknown INTEGER NOT NULL DEFAULT 0\n);",
         );
         assert_ne!(old_schema, SCHEMA, "the old schema really lacks the columns");

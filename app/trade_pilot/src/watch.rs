@@ -92,6 +92,9 @@ pub struct KeptExit {
     pub record: Option<crate::storage::StopAdjustments>,
     /// The orders the person deleted.
     pub deleted: Vec<i32>,
+    /// Placed again into the trade's current OCA group (a stop a conversion is about to replace, say) instead of a fresh one of
+    /// its own: there is something else on the trade it still belongs with.
+    pub rejoin: bool,
     /// When the delete was sent: a kept exit whose orders have not ended within `KEPT_EXIT_WAIT` was left alone by TWS.
     pub at: Instant,
 }

@@ -863,6 +863,7 @@ fn stored_put_spread() -> StoredTrade {
         qty: 2,
         multiplier: 100,
         price_open: rust_decimal::Decimal::from_str_exact("1.00").unwrap(),
+        underlying_price_open: Some(rust_decimal::Decimal::from_str_exact("6680.50").unwrap()),
         delta: 4.0,
         short_put: Some(StoredLeg { con_id: 11, strike: "6650".into() }),
         long_put: Some(StoredLeg { con_id: 12, strike: "6640".into() }),

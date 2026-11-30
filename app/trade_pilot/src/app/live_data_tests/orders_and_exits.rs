@@ -15,6 +15,14 @@ fn the_settings_file_keeps_its_flat_keys_with_grouped_switches() {
 }
 
 #[test]
+fn a_filled_template_order_records_the_underlyings_live_price_at_entry() {
+    let (mut app, commands) = app_with_a_sent_template_order(true);
+    filled_trade_with_exits(&mut app, &commands);
+    let trade = app.trades_stored.first().unwrap();
+    assert_eq!(trade.underlying_price_open, Some(Decimal::from(6700)), "the live SPX price the chain had at the fill");
+}
+
+#[test]
 fn an_unfilled_order_is_re_priced_every_fill_wait_and_cancelled_after_the_last_attempt() {
     let (mut app, commands) = app_with_a_sent_template_order(true);
     assert_eq!(placed_limits(&drain(&commands)), [-0.3], "the order itself: a 0.30 credit");

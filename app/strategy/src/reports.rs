@@ -393,6 +393,7 @@ mod tests {
             qty: 2,
             multiplier: 100,
             price_open: rust_decimal::Decimal::from_str_exact("1.2").unwrap(),
+            underlying_price_open: None,
             delta: 0.0,
             short_put: None,
             long_put: None,

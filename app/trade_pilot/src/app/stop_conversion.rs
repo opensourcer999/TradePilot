@@ -159,18 +159,36 @@ impl App {
         }
     }
 
-    /// Cancels the working stop of the trade at `index` so that it is placed again on `legs`.
+    /// Cancels the working stop of the trade at `index` so that it is placed again on `legs`. Its profit target, if it has one,
+    /// shares the stop's OCA group, so TWS cancels it with the stop; it is kept on record (`KeptExit`) so it is placed again,
+    /// joining the replaced stop's group, once both have ended (`place_kept_exits`).
     fn start_stop_conversion(&mut self, index: usize, trade: &StoredTrade, legs: Vec<(i32, i32, bool)>, reason: &str) {
         let label = trade.label();
         let Some(mut next) = trade.adjustments.clone() else { return };
         self.log(&format!("{label}: {reason} - the stop at {} is placed again on {} leg(s)", next.stop.as_deref().unwrap_or("-"), legs.len()));
+        let stop_ids: Vec<i32> = [trade.stop_order_id, trade.stop_limit_order_id].into_iter().flatten().collect();
+        let target_ids = super::attach::working_target_ids(trade);
+        if let (false, Some(price)) = (target_ids.is_empty(), trade.target_now()) {
+            self.watch.kept_exits.retain(|kept| kept.trade != trade.key());
+            self.watch.kept_exits.push(crate::watch::KeptExit {
+                trade: trade.key(),
+                stop: false,
+                price,
+                record: None,
+                orders: target_ids,
+                deleted: stop_ids.clone(),
+                rejoin: true,
+                at: self.clock.instant(),
+            });
+        }
         let mut cancelled = true;
-        for order_id in [trade.stop_order_id, trade.stop_limit_order_id].into_iter().flatten() {
+        for order_id in stop_ids {
             self.log(&format!("Cancel {order_id} (stop conversion)"));
             cancelled &= self.submit_cancel(order_id).is_ok();
         }
         if !cancelled {
             self.log(&format!("{label}: the old stop could not be cancelled - the stop stays as it is"));
+            self.watch.kept_exits.retain(|kept| kept.trade != trade.key());
             return;
         }
         next.legs = legs;

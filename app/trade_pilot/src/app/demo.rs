@@ -62,6 +62,7 @@ fn demo_trade(order_id: i32, kind: &str, right: &str, legs: [(i32, &str); 2], qt
         qty,
         multiplier: 100,
         price_open: open_price,
+        underlying_price_open: Some(price("5938.20")),
         delta: if put { 4.2 } else { -3.6 },
         short_put: if put { short.clone() } else { None },
         long_put: if put { long.clone() } else { None },
