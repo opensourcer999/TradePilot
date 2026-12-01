@@ -6,6 +6,7 @@
 //! not been placed by then is given up and reported. The order is the one of a manual close (`place_close_order`).
 
 use super::{mask_account, App, Decimal, Duration, StoredTrade};
+use crate::storage::AlertKind;
 use crate::trade_mail;
 use crate::watch::ProgressiveClose;
 use chrono::NaiveDateTime;
@@ -44,7 +45,7 @@ impl App {
                 self.log(&format!(
                     "WARNING: Timed exit of {label} planned for {planned} did not complete within 5 minutes - given up, close the trade by hand"
                 ));
-                self.notify_trade_mail(&trade_mail::close_aborted(&format!("{label} ({})", mask_account(&trade.account)), &planned), true, true);
+                self.notify_alert(AlertKind::TimedCloseFailed, &trade_mail::close_aborted(&format!("{label} ({})", mask_account(&trade.account)), &planned));
                 self.drop_timed_exit(index);
                 continue;
             }

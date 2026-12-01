@@ -192,12 +192,21 @@ impl App {
                         })
                     });
                     ui.label(self.tr("Underlying Sec Type", "Basiswert-Kontraktart"));
+                    let sec_type_options = [
+                        ("STK", self.tr("STK (Stock)", "STK (Aktie)")),
+                        ("IND", self.tr("IND (Index)", "IND (Index)")),
+                        ("FUT", self.tr("FUT (Future)", "FUT (Future)")),
+                    ];
+                    let selected_label =
+                        sec_type_options.iter().find(|(t, _)| *t == self.instant.underlying_sec_type).map_or("", |(_, label)| label);
                     crate::widgets::metal_combo(ui, |ui| {
-                        egui::ComboBox::from_id_salt("instant_underlying_sec_type").selected_text(self.instant.underlying_sec_type.clone()).show_ui(ui, |ui| {
-                            for t in ["STK", "IND", "FUT"] {
-                                ui.selectable_value(&mut self.instant.underlying_sec_type, t.to_string(), t);
-                            }
-                        })
+                        egui::ComboBox::from_id_salt("instant_underlying_sec_type")
+                            .selected_text(selected_label)
+                            .show_ui(ui, |ui| {
+                                for (t, label) in sec_type_options {
+                                    ui.selectable_value(&mut self.instant.underlying_sec_type, t.to_string(), label);
+                                }
+                            })
                     });
                     ui.end_row();
                     ui.label("");

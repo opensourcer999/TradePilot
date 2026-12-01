@@ -679,15 +679,40 @@ fn table_cell_frame(ui: &mut egui::Ui, width: f32, height: f32, right: bool, add
 /// With nothing selected nothing changes; a password field is never copied. Once copied, the
 /// selection is removed in the next frame (`clear_selection_after_copy`).
 pub fn copy_on_right_click(events: &mut Vec<egui::Event>) {
-    let is_right = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, .. });
-    let right_press = events.iter().any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, .. }));
-    events.retain(|event| !is_right(event));
+    let is_right_elsewhere =
+        |event: &egui::Event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, pos, .. } if !over_a_header(*pos));
+    let right_press = events
+        .iter()
+        .any(|event| matches!(event, egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: true, pos, .. } if !over_a_header(*pos)));
+    events.retain(|event| !is_right_elsewhere(event));
     if right_press {
         CLEAR_SELECTION_PENDING.store(true, Ordering::Relaxed);
         if !events.iter().any(|event| matches!(event, egui::Event::Copy)) {
             events.push(egui::Event::Copy);
         }
     }
+}
+
+thread_local! {
+    /// The header-row rects of every arranged table drawn last frame, so a right click there opens its "Reset layout"
+    /// menu instead of being turned into a copy by `copy_on_right_click` - the one exception to "the right mouse button
+    /// is used for nothing else in TradePilot".
+    static HEADER_RECTS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Marks a header cell of an arranged table so a right click on it is left for its context menu.
+fn register_header_rect(rect: egui::Rect) {
+    HEADER_RECTS.with(|cell| cell.borrow_mut().push(rect));
+}
+
+/// Forgets the header rects of the frame just drawn; called once at the start of every frame, before the next one
+/// draws its own tables and registers theirs again.
+pub fn clear_header_rects() {
+    HEADER_RECTS.with(|cell| cell.borrow_mut().clear());
+}
+
+fn over_a_header(pos: egui::Pos2) -> bool {
+    HEADER_RECTS.with(|cell| cell.borrow().iter().any(|rect| rect.contains(pos)))
 }
 
 /// Set when a right click asked for a copy: the selection is cleared in the following frame.
@@ -768,7 +793,7 @@ fn grid_font_size() -> f32 {
 /// ellipsis. Column widths are shares of the available width. The text size and row height follow
 /// the grid font size of the settings.
 pub fn data_table(ui: &mut egui::Ui, id: &str, columns: &[TableColumn], rows: &[Vec<TableCell>]) {
-    let _ = table_core(ui, id, columns, rows, (false, None, &[], &[]), false);
+    let _ = table_core(ui, id, columns, rows, (false, None, &[], &[]), false, false);
 }
 
 /// The box in front of a row of a list that can be selected: empty, or filled with a tick for the
@@ -874,7 +899,7 @@ pub fn toggle_selection<K: PartialEq>(current: &mut Vec<K>, clicks: RowClicks, k
 /// `data_table` whose rows can be selected: a column of boxes in front shows the `selected` row with a tick
 /// (its text is bold too), and the clicks of this frame are returned.
 pub fn data_table_rows(ui: &mut egui::Ui, id: &str, columns: &[TableColumn], rows: &[Vec<TableCell>], selected: Option<usize>) -> RowClicks {
-    table_core(ui, id, columns, rows, (true, selected, &[], &[]), false).0
+    table_core(ui, id, columns, rows, (true, selected, &[], &[]), false, false).0
 }
 
 /// How far the text of a table stays from the ends of its row strips.
@@ -909,7 +934,9 @@ pub fn arranged_table(
         order.iter().filter_map(|i| columns.get(*i).map(|c| TableColumn { weight: widths.get(*i).copied().unwrap_or(c.weight), ..c.clone() })).collect();
     let rows: Vec<Vec<TableCell>> = rows.iter().map(|row| order.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
     let select = selection.unwrap_or_default();
-    let (clicks, edit) = table_core(ui, id, &arranged, &rows, (selection.is_some(), select.selected, select.ticked, select.locked), true);
+    let keep_customized = crate::column_order::has_custom_widths(id);
+    let (clicks, edit) =
+        table_core(ui, id, &arranged, &rows, (selection.is_some(), select.selected, select.ticked, select.locked), true, keep_customized);
     if let Some((from, to)) = edit.moved {
         crate::column_order::move_column(id, keys, from, to);
         ui.ctx().request_repaint();
@@ -968,7 +995,7 @@ fn movable_header(ui: &mut egui::Ui, title: RichText, table_id: egui::Id, place:
     let header = ui
         .dnd_drag_source(table_id.with(place), payload, |ui| {
             ui.set_min_size(ui.available_size());
-            ui.label(title);
+            ui.add(egui::Label::new(title).truncate());
         })
         .response
         .on_hover_cursor(egui::CursorIcon::Grab);
@@ -999,6 +1026,89 @@ fn resize_grip(ui: &egui::Ui, cell: egui::Rect, spacing_x: f32, table_id: egui::
     }
 }
 
+/// The columns and rows a table actually draws, the width one weight unit gets, and the width of each drawn column -
+/// which together always fill exactly `room`, so a table never reaches past its card into the window's edge. Every
+/// table leaves out the columns that would get too narrow to read. At the table's own widths that happens at
+/// `min_width` ("Mobile Friendly Grid" drops early, at the `font * 3.5` a reader needs); once the person has sized a
+/// column by hand (`keep_customized`) only when not even the bare 24pt floor fits any more - a column they made narrow
+/// on purpose stays, at that floor.
+fn table_columns_and_rows(
+    columns: &[TableColumn],
+    rows: &[Vec<TableCell>],
+    room: f32,
+    min_width: f32,
+    spacing_x: f32,
+    keep_customized: bool,
+) -> TableFit {
+    let all_weights: Vec<f32> = columns.iter().map(|c| c.weight).collect();
+    let shown: Vec<usize> = if keep_customized { columns_at_floor(columns.len(), room, spacing_x) } else { visible_columns(&all_weights, room, min_width, spacing_x) };
+    let shown_columns: Vec<TableColumn> = shown.iter().filter_map(|i| columns.get(*i).cloned()).collect();
+    let shown_rows: Vec<Vec<TableCell>> = rows.iter().map(|row| shown.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
+    let usable = (room - spacing_x * (shown_columns.len().to_f32().unwrap_or(0.0) - 1.0)).max(0.0);
+    let weights: Vec<f32> = shown_columns.iter().map(|c| c.weight).collect();
+    let unit = usable / weights.iter().sum::<f32>().max(0.1);
+    let widths = fit_widths(&weights, usable, COLUMN_WIDTH_FLOOR);
+    TableFit { shown, columns: shown_columns, rows: shown_rows, unit, widths }
+}
+
+/// What `table_columns_and_rows` decided: the places of the drawn columns among all, those columns and the rows' cells
+/// in them, the width of one weight unit (for sizing by drag) and each drawn column's width.
+struct TableFit {
+    shown: Vec<usize>,
+    columns: Vec<TableColumn>,
+    rows: Vec<Vec<TableCell>>,
+    unit: f32,
+    widths: Vec<f32>,
+}
+
+/// The columns (by index) of `count` that fit `room` at the bare 24pt floor each: all of them while they do, else
+/// left out from the second to last one backwards, as `visible_columns` does. At least two are kept.
+fn columns_at_floor(count: usize, room: f32, spacing: f32) -> Vec<usize> {
+    let mut shown: Vec<usize> = (0..count).collect();
+    loop {
+        let n = shown.len().to_f32().unwrap_or(0.0);
+        if shown.len() <= 2 || n * COLUMN_WIDTH_FLOOR + spacing * (n - 1.0) <= room {
+            return shown;
+        }
+        shown.remove(shown.len() - 2);
+    }
+}
+
+/// Column widths in proportion to `weights` that add up to exactly `usable`, none below `floor`: a column whose share
+/// would be narrower is held at the floor and the others give up what it takes, instead of the table growing wider.
+fn fit_widths(weights: &[f32], usable: f32, floor: f32) -> Vec<f32> {
+    let mut floored = vec![false; weights.len()];
+    loop {
+        let held = floored.iter().filter(|f| **f).count().to_f32().unwrap_or(0.0);
+        let free = (usable - floor * held).max(0.0);
+        let total: f32 = weights.iter().zip(&floored).filter(|(_, f)| !**f).map(|(w, _)| *w).sum();
+        let unit = if total > 0.0 { free / total } else { 0.0 };
+        let mut changed = false;
+        for (weight, held) in weights.iter().zip(floored.iter_mut()) {
+            if !*held && weight * unit < floor {
+                *held = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return weights.iter().zip(&floored).map(|(w, held)| if *held { floor } else { w * unit }).collect();
+        }
+    }
+}
+
+/// Marks `cell` as a header a right click on opens a "Reset layout" menu for, instead of the usual copy (see
+/// `copy_on_right_click`): the one way to recover a layout once dragging has hidden or squeezed a column too far.
+fn header_reset_menu(ui: &mut egui::Ui, cell: egui::Rect, table_id: egui::Id, place: usize, edit: &mut TableEdit) {
+    register_header_rect(cell);
+    let reset_label = if strategy::dates::german() { "Layout zurücksetzen" } else { "Reset layout" };
+    ui.interact(cell, table_id.with(("header_menu", place)), egui::Sense::click()).context_menu(|ui| {
+        if ui.button(reset_label).clicked() {
+            edit.widths_reset = true;
+            ui.close_menu();
+        }
+    });
+}
+
 /// The one table behind `data_table`, `data_table_rows` and `arranged_table`: `selection` (selectable, selected row, further ticked
 /// rows, locked rows) adds the column of boxes in front; when `arranged` the headers can be dragged onto each other and their borders sized,
 /// and what the person did is returned (see `TableEdit`, places in `columns`).
@@ -1009,6 +1119,7 @@ fn table_core(
     rows: &[Vec<TableCell>],
     selection: (bool, Option<usize>, &[usize], &[usize]),
     arranged: bool,
+    keep_customized: bool,
 ) -> (RowClicks, TableEdit) {
     let (selectable, selected, ticked, locked) = selection;
     let is_ticked = |row: usize| selected == Some(row) || ticked.contains(&row);
@@ -1020,25 +1131,18 @@ fn table_core(
     let (header_height, row_height, spacing_x) = if compact { (font * 1.5, font * 1.6, 6.0) } else { (font * 1.9, font * 2.0, 12.0) };
     let mark_width = if selectable { font * 1.2 + spacing_x } else { 0.0 };
     let room = (ui.available_width() - mark_width - 4.0 - 2.0 * TABLE_INSET).max(0.0);
-    // Every table leaves out the columns that would get too narrow to read, so it never needs more than the width there is.
-    // "Mobile Friendly Grid" drops columns early, at the same `font * 3.5` a reader still needs to make out the text; a
-    // normal table only has to drop columns once its 24pt-per-column floor (`width` below) would no longer fit `room` -
-    // below that point the floor would inflate the table past its own card into whatever sits beside or below it.
     let min_width = if compact { font * 3.5 } else { COLUMN_WIDTH_FLOOR + 10.0 };
-    let all_weights: Vec<f32> = columns.iter().map(|c| c.weight).collect();
-    let shown: Vec<usize> = visible_columns(&all_weights, room, min_width, spacing_x);
-    let columns: Vec<TableColumn> = shown.iter().filter_map(|i| columns.get(*i).cloned()).collect();
-    let rows: Vec<Vec<TableCell>> = rows.iter().map(|row| shown.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
+    let TableFit { shown, columns, rows, unit, widths } = table_columns_and_rows(columns, rows, room, min_width, spacing_x, keep_customized);
     let (columns, rows) = (columns.as_slice(), rows.as_slice());
-    let usable = (room - spacing_x * (columns.len().to_f32().unwrap_or(0.0) - 1.0)).max(0.0);
-    let unit = usable / columns.iter().map(|c| c.weight).sum::<f32>().max(0.1);
-    let width = |i: usize| columns.get(i).map_or(40.0, |c| (c.weight * unit).max(COLUMN_WIDTH_FLOOR));
+    let width = |i: usize| widths.get(i).copied().unwrap_or(COLUMN_WIDTH_FLOOR);
     let mut plastic = PlasticRows::default();
     // The text keeps a little distance from the ends of the strips.
     let grid = egui::Frame::none()
         .inner_margin(egui::Margin::symmetric(TABLE_INSET, 0.0))
         .show(ui, |ui| {
-            egui::Grid::new(id).spacing([spacing_x, 2.0]).show(ui, |ui| {
+            // Without `min_col_width(0.0)` egui widens every column narrower than its 40pt `interact_size` to 40pt, so
+            // the table would grow past the width its columns were sized to fill.
+            egui::Grid::new(id).spacing([spacing_x, 2.0]).min_col_width(0.0).show(ui, |ui| {
                 plastic.row(ui, true);
                 if selectable {
                     table_cell_frame(ui, font * 1.2, header_height, false, |_| {});
@@ -1055,12 +1159,15 @@ fn table_core(
                                 edit.moved = Some(drop);
                             }
                         } else {
-                            ui.label(title);
+                            ui.add(egui::Label::new(title).truncate());
                         }
                     });
                     // Every border but the one after the last column can be dragged.
                     if let (true, Some(next)) = (arranged, shown.get(i + 1)) {
                         resize_grip(ui, cell, spacing_x, table_id, (place, *next), unit, &mut edit);
+                    }
+                    if arranged {
+                        header_reset_menu(ui, cell, table_id, place, &mut edit);
                     }
                 }
                 ui.end_row();
@@ -1119,6 +1226,9 @@ fn table_core(
 
 /// A centred, muted message for an empty list: a short title and a hint what fills it.
 pub fn empty_state(ui: &mut egui::Ui, title: &str, hint: &str) {
+    // Centering the text alone would shrink the ui to it, and with it the card's own frame (drawn around the ui's
+    // used rect, not its allotted width) - narrower than a sibling card whose content fills the width.
+    ui.set_min_width(ui.available_width());
     ui.add_space(14.0);
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(title).size(14.0).color(muted_text()).strong());
@@ -1160,6 +1270,8 @@ pub struct TradeRowView {
     pub open: String,
     /// The underlying's price when the trade was entered (`-` for a trade this was never captured for).
     pub underlying_open: String,
+    /// The underlying's current price, live every second (`-` without a quote or chain price for it).
+    pub underlying_now: String,
     /// The stop and the profit target as they stand (`-` where there is none).
     pub stop: String,
     pub target: String,
@@ -1177,12 +1289,12 @@ pub struct TradeRowView {
 }
 
 /// The Dashboard's list of the trades this app opened today, with live bid, mid, ask and profit.
-/// `titles` are the fourteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Underlying Open, Stop,
-/// Target, Bid, Mid, Ask, P/L).
+/// `titles` are the fifteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Underlying Entry,
+/// Underlying, Stop, Target, Bid, Mid, Ask, P/L).
 /// The list of today's trades. The result holds the stored indexes of the trades clicked and double-clicked in this
 /// frame (see `next_selection`). `selected` is shown with a tick.
-pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 14], selected: Option<usize>) -> RowClicks {
-    let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 15], selected: Option<usize>) -> RowClicks {
+    let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
     let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (title, weight))| TableColumn::new(*title, weight, i >= 4)).collect();
     let cells: Vec<Vec<TableCell>> = rows
         .iter()
@@ -1205,6 +1317,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 14],
                 plain(&r.qty),
                 plain(&r.open),
                 plain(&r.underlying_open),
+                plain(&r.underlying_now),
                 match &r.stop_note {
                     Some(note) => {
                         TableCell { text: format!("{} !", r.stop), color: Some(ORANGE_WARN), strong: true, hover: Some(note.clone()), ..TableCell::default() }
@@ -1222,7 +1335,8 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 14],
     let position = selected.and_then(|index| rows.iter().position(|r| r.index == index));
     // Only an open trade can be selected (its buttons are under the list); a closed one has nothing to act on.
     let locked: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.status != crate::trade_summary::TradeStatus::Open.as_str()).map(|(i, _)| i).collect();
-    let keys = ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "stop", "target", "bid", "mid", "ask", "profit"];
+    let keys =
+        ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask", "profit"];
     let clicks = arranged_table(ui, "trade_table", &keys, &columns, &cells, Some(RowSelection { selected: position, ticked: &[], locked: &locked }));
     let index_of = |row: Option<usize>| row.and_then(|row| rows.get(row)).map(|r| r.index);
     RowClicks { clicked: index_of(clicks.clicked), double_clicked: index_of(clicks.double_clicked) }
@@ -1438,8 +1552,9 @@ thread_local! {
 }
 
 /// A card as on the Dashboard: a display sunk into a metal frame. Inside another frame it is only a group of its own,
-/// so frames are never nested.
-pub fn framed_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// so frames are never nested. Returns the card's own final width (its painted border), for a caller that wants to
+/// check it against a sibling's (see `App::log_card_width`).
+pub fn framed_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) -> f32 {
     let fill_width = !ui.layout().main_dir().is_horizontal();
     let body = |ui: &mut egui::Ui| {
         if fill_width {
@@ -1448,21 +1563,31 @@ pub fn framed_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) 
         add_contents(ui);
     };
     if IN_FRAME.with(std::cell::Cell::get) {
-        egui::Frame::none().inner_margin(egui::vec2(0.0, 6.0)).show(ui, body);
-        return;
+        egui::Frame::none().inner_margin(egui::vec2(0.0, 6.0)).show(ui, body).response.rect.width()
+    } else {
+        let outer = IN_FRAME.with(|cell| cell.replace(true));
+        let width = metal_frame(ui, egui::Margin::symmetric(21.0, 19.0), true, body);
+        IN_FRAME.with(|cell| cell.set(outer));
+        width
     }
-    let outer = IN_FRAME.with(|cell| cell.replace(true));
-    metal_frame(ui, egui::Margin::symmetric(21.0, 19.0), true, body);
-    IN_FRAME.with(|cell| cell.set(outer));
 }
 
-/// A frame of the metal design: the contents on a raised steel plate, or, with `recessed`, in a display sunk into the panel.
-fn metal_frame(ui: &mut egui::Ui, margin: egui::Margin, recessed: bool, add_contents: impl FnOnce(&mut egui::Ui)) {
+/// A frame of the metal design: the contents on a raised steel plate, or, with `recessed`, in a display sunk into the
+/// panel. Returns the frame's own final width (its painted border).
+fn metal_frame(ui: &mut egui::Ui, margin: egui::Margin, recessed: bool, add_contents: impl FnOnce(&mut egui::Ui)) -> f32 {
     let background = ui.painter().add(egui::Shape::Noop);
     let out = egui::Frame::none().inner_margin(margin).show(ui, add_contents);
     let rect = out.response.rect;
+    #[cfg(test)]
+    LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow_mut().push(rect));
     let shape = if recessed { crate::metal_tex::frame(ui.ctx(), rect, CARD_ROUNDING + 4.0) } else { crate::metal_tex::plate(ui.ctx(), rect, CARD_ROUNDING) };
     ui.painter().set(background, shape);
+    rect.width()
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_METAL_FRAME_RECTS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A simple line chart of a running total: one point per day (spread evenly), the zero line, the
@@ -2064,6 +2189,232 @@ mod tests {
         let (_, widths) = crate::column_order::layout(id, &keys, &[1.0, 1.0, 1.0]);
         assert!(widths[0] > 1.1 && widths[1] < 0.9, "the first column grew, the second gave it up: {widths:?}");
         assert!((widths[0] + widths[1] - 2.0).abs() < 1e-3 && (widths[2] - 1.0).abs() < 1e-6, "the table keeps its width: {widths:?}");
+    }
+
+    #[test]
+    fn the_real_dashboard_trades_table_fits_its_card_without_overlap_at_the_apps_own_default_window() {
+        let ctx = egui::Context::default();
+        let id = "test_real_trade_table";
+        let keys = [
+            "trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask",
+            "profit",
+        ];
+        let titles =
+            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Bid", "Mid", "Ask", "G/V"];
+        let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+        let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (t, w))| TableColumn::new(*t, w, i >= 4)).collect();
+        let row = vec![TableCell::new("x"); 15];
+        // The card content width of "Deine Trades" at the app's default, sidebar-expanded window (1430px wide): the
+        // same figure derived from `app.rs`'s `SidePanel` (320), `CentralPanel` margin (20 each side) and
+        // `framed_card`'s own metal margin (21 each side) + scrollbar gap (10).
+        let card_width = 1430.0 - 320.0 - 2.0 * 20.0 - 2.0 * 21.0 - 10.0;
+        let frame = |events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(card_width, 300.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..egui::RawInput::default() };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = arranged_table(ui, id, &keys, &columns, std::slice::from_ref(&row), Some(RowSelection::default()));
+                });
+            })
+        };
+        let cursor_at = |pos: egui::Pos2| frame(vec![egui::Event::PointerMoved(pos)]).platform_output.cursor_icon;
+        let _ = frame(Vec::new());
+        let header_y = (0_u16..80)
+            .step_by(2)
+            .map(f32::from)
+            .find(|y| (0_u16..200).step_by(5).any(|x| cursor_at(egui::pos2(f32::from(x), *y)) == egui::CursorIcon::Grab))
+            .expect("the header row");
+        // Every border's x (there is one fewer than columns when none were dropped).
+        let mut borders = Vec::new();
+        let mut was_border = false;
+        let card_width_u16 = card_width.to_u16().unwrap_or(0);
+        for x in (0_u16..card_width_u16).map(f32::from) {
+            let is_border = cursor_at(egui::pos2(x, header_y)) == egui::CursorIcon::ResizeHorizontal;
+            if is_border && !was_border {
+                borders.push(x);
+            }
+            was_border = is_border;
+        }
+        // What `visible_columns` itself kept, at this exact room (`table_core`'s formula: font 14, selectable, 10pt table inset).
+        let mark_width = 14.0_f32.mul_add(1.2, 12.0);
+        let room = card_width - mark_width - 4.0 - 20.0;
+        let shown = visible_columns(&weights, room, COLUMN_WIDTH_FLOOR + 10.0, 12.0);
+        assert_eq!(borders.len(), shown.len() - 1, "found a different column count than `visible_columns` itself keeps: borders {borders:?}, shown {shown:?}");
+        let font = egui::FontId::proportional(14.0 * 0.85);
+        let text_width = |text: &str| ctx.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE).size().x);
+        let mut left = 60.0; // the mark column before the first header starts a little before this probe x
+        for (&i, &border_x) in shown.iter().zip(borders.iter().chain(std::iter::once(&card_width))) {
+            let title = titles[i];
+            let column_width = border_x - left;
+            let needed = text_width(title);
+            assert!(column_width >= needed, "{title:?} needs {needed:.1}pt but its column is only {column_width:.1}pt wide - headers would overlap");
+            left = border_x + 12.0; // spacing_x between columns
+        }
+    }
+
+    #[test]
+    fn a_card_with_only_empty_state_is_exactly_as_wide_as_one_with_a_full_table() {
+        let ctx = egui::Context::default();
+        LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow_mut().clear());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1070.0, 400.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                framed_card(ui, |ui| {
+                    let columns = vec![TableColumn::new("A", 1.0, false), TableColumn::new("B", 1.0, false)];
+                    let rows = vec![vec![TableCell::new("1"), TableCell::new("2")]];
+                    data_table(ui, "full_table_card", &columns, &rows);
+                });
+                framed_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Geplante Aufgaben");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label("Satz:");
+                        });
+                    });
+                    empty_state(ui, "No scheduled tasks today", "Scheduled trades of today are listed here.");
+                });
+            });
+        });
+        let rects = LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow().clone());
+        let last_two = &rects[rects.len() - 2..];
+        assert!(
+            (last_two[0].width() - last_two[1].width()).abs() < 0.5,
+            "the empty-state card is a different width than the table card: {last_two:?}"
+        );
+    }
+
+    #[test]
+    fn column_widths_always_add_up_to_the_room_even_with_a_column_below_the_floor() {
+        // The real stored layout that pushed "Deine Trades" past the window's edge: DTE dragged to 0.39.
+        let weights = [2.0, 1.36, 2.13, 1.92, 0.39, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+        let usable = 700.0;
+        let widths = fit_widths(&weights, usable, COLUMN_WIDTH_FLOOR);
+        let total: f32 = widths.iter().sum();
+        assert!((total - usable).abs() < 0.01, "the columns must fill the room exactly, not more: {total} vs {usable}");
+        assert!(widths.iter().all(|w| *w >= COLUMN_WIDTH_FLOOR - 0.01), "no column below the floor: {widths:?}");
+        assert!((fit_widths(&[1.0, 1.0], 100.0, 24.0).iter().sum::<f32>() - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_resized_dashboard_trades_table_stays_inside_its_card_at_the_apps_own_default_window() {
+        let ctx = egui::Context::default();
+        let id = "test_resized_trade_table";
+        let keys = [
+            "trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask",
+            "profit",
+        ];
+        crate::column_order::set_widths(id, &[("strikes", 2.127), ("dte", 0.39), ("order_ref", 1.359), ("expiry", 1.923)], false);
+        let titles =
+            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Bid", "Mid", "Ask", "G/V"];
+        let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
+        let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (t, w))| TableColumn::new(*t, w, i >= 4)).collect();
+        let row = vec![TableCell::new("x"); 15];
+        let card_width = 1430.0 - 320.0 - 2.0 * 20.0 - 2.0 * 21.0 - 10.0;
+        let mut used = 0.0;
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(card_width, 300.0));
+        for _ in 0..4 {
+            let input = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    let _ = arranged_table(ui, id, &keys, &columns, std::slice::from_ref(&row), Some(RowSelection::default()));
+                    used = ui.min_rect().width();
+                });
+            });
+        }
+        assert!(used <= card_width + 0.5, "the table is {used:.1}pt wide in a {card_width:.1}pt card: it reaches past its right edge");
+    }
+
+    #[test]
+    fn two_cards_in_a_scroll_area_stay_the_same_width_once_a_scrollbar_is_needed() {
+        // Reproduces the real Dashboard: `CentralPanel` -> `ScrollArea::vertical` -> two sibling `framed_card`s, on a
+        // viewport short enough, and with a first card tall enough, that the scrollbar is only known to be needed
+        // partway through this very layout pass - after the first card already claimed its width.
+        let ctx = egui::Context::default();
+        LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow_mut().clear());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1070.0, 300.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    framed_card(ui, |ui| {
+                        let columns = vec![TableColumn::new("A", 1.0, false), TableColumn::new("B", 1.0, false)];
+                        let rows: Vec<Vec<TableCell>> = (0..30).map(|i| vec![TableCell::new(i.to_string()), TableCell::new("x")]).collect();
+                        data_table(ui, "tall_table_card", &columns, &rows);
+                    });
+                    framed_card(ui, |ui| {
+                        empty_state(ui, "No scheduled tasks today", "Scheduled trades of today are listed here.");
+                    });
+                });
+            });
+        });
+        let rects = LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow().clone());
+        let last_two = &rects[rects.len() - 2..];
+        assert!(
+            (last_two[0].width() - last_two[1].width()).abs() < 0.5,
+            "the second card is a different width once a scrollbar appears partway down the page: {last_two:?}"
+        );
+    }
+
+    #[test]
+    fn an_arranged_table_never_drops_a_column_even_when_one_was_dragged_very_narrow() {
+        let ctx = egui::Context::default();
+        let id = "test_no_drop_table";
+        let keys = ["a", "b", "c", "d", "e", "f"];
+        // The same shape that made a column vanish for real: a narrow one (DTE-like) next to five normal ones, on a
+        // screen too tight for `visible_columns` to keep all six at the auto floor.
+        let columns = vec![
+            TableColumn::new("Alpha", 2.0, false),
+            TableColumn::new("Beta", 1.2, false),
+            TableColumn::new("Gamma", 2.4, false),
+            TableColumn::new("Delta", 0.6, false),
+            TableColumn::new("Epsilon", 1.0, false),
+            TableColumn::new("Zeta", 1.6, false),
+        ];
+        let rows = vec![vec![TableCell::new("1"), TableCell::new("2"), TableCell::new("3"), TableCell::new("4"), TableCell::new("5"), TableCell::new("6")]];
+        let frame = |events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(380.0, 300.0));
+            let input = egui::RawInput { events, screen_rect: Some(screen), ..egui::RawInput::default() };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = arranged_table(ui, id, &keys, &columns, &rows, Some(RowSelection::default()));
+                });
+            })
+        };
+        let cursor_at = |pos: egui::Pos2| frame(vec![egui::Event::PointerMoved(pos)]).platform_output.cursor_icon;
+        let count_borders = |header_y: f32| {
+            let mut borders = 0;
+            let mut was_border = false;
+            for x in (0_u16..380).map(f32::from) {
+                let is_border = cursor_at(egui::pos2(x, header_y)) == egui::CursorIcon::ResizeHorizontal;
+                if is_border && !was_border {
+                    borders += 1;
+                }
+                was_border = is_border;
+            }
+            borders
+        };
+        let header_y = (0_u16..80).step_by(2).map(f32::from).find(|y| cursor_at(egui::pos2(100.0, *y)) == egui::CursorIcon::Grab).expect("the header row");
+        // Before any drag, this narrow a screen already drops some of the 6 columns at their own, default widths -
+        // the unmodified case `table_columns_and_rows`'s `visible_columns` still has to cover.
+        assert!(count_borders(header_y) < 5, "narrow enough to drop a column at the default widths, to set up the real check below");
+        // Dragging the first border a little makes the widths the person's own (`column_order::set_widths`): from here
+        // on, none of the 6 may be dropped, even still on a screen this narrow.
+        let grip_x = (0_u16..380).map(f32::from).find(|x| cursor_at(egui::pos2(*x, header_y)) == egui::CursorIcon::ResizeHorizontal).expect("a border");
+        let grip = egui::pos2(grip_x, header_y);
+        let press = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(vec![press(grip, true)]);
+        for step in 1_u16..=6 {
+            let _ = frame(vec![egui::Event::PointerMoved(grip + egui::vec2(3.0 * f32::from(step), 0.0))]);
+        }
+        let _ = frame(vec![press(grip + egui::vec2(18.0, 0.0), false)]);
+        let _ = frame(Vec::new());
+        assert_eq!(count_borders(header_y), 5, "all 6 columns should show (5 borders between them) once their widths are the person's own");
     }
 
     fn button(button: egui::PointerButton, pressed: bool) -> egui::Event {

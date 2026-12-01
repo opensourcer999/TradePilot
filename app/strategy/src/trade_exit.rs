@@ -840,8 +840,8 @@ pub fn close_legs(trade: &StoredTrade) -> Vec<ComboLegSpec> {
 /// is left. `None` for no legs or a strike that cannot be sent.
 #[must_use]
 pub fn exit_contract(trade: &StoredTrade, legs: &[ComboLegSpec]) -> Option<IbContract> {
-    let exchange = "SMART".to_string();
-    let mut contract = IbContract { symbol: trade.symbol.clone(), exchange: exchange.clone(), currency: "USD".to_string(), ..IbContract::default() };
+    let (exchange, currency) = crate::trade_entry::index_exchange_currency(&trade.symbol).unwrap_or(("SMART", "USD"));
+    let mut contract = IbContract { symbol: trade.symbol.clone(), exchange: exchange.to_string(), currency: currency.to_string(), ..IbContract::default() };
     match legs {
         [] => None,
         [only] => {
@@ -867,7 +867,7 @@ pub fn exit_contract(trade: &StoredTrade, legs: &[ComboLegSpec]) -> Option<IbCon
             contract.sec_type = "BAG".to_string();
             contract.combo_legs = many
                 .iter()
-                .map(|l| IbComboLeg { con_id: l.con_id, ratio: l.ratio, action: l.action.as_str().to_string(), exchange: exchange.clone() })
+                .map(|l| IbComboLeg { con_id: l.con_id, ratio: l.ratio, action: l.action.as_str().to_string(), exchange: exchange.to_string() })
                 .collect();
             Some(contract)
         }

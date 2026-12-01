@@ -33,6 +33,7 @@ mod schedule_editor;
 mod schedule_export;
 mod schedule_form;
 mod schedule_run;
+mod secrets;
 mod settings_help;
 mod storage;
 mod templates;

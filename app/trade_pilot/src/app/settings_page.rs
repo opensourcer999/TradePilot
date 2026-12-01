@@ -6,9 +6,48 @@ use super::{
     text_primary, time_picker, toggle_switch, ui_mode_name, white_card, write_backup, App, Color32, Duration, Lang, PathBuf, PersistedSettings, RichText,
     SettingsTab, SymbolConfig, TableCell, TableColumn, ACCENT_BLUE, MAINTAIN_CONNECTION_OPTIONS, ORANGE_WARN, STATUS_ERROR, STATUS_OK,
 };
+use crate::storage::AlertKind;
 use eframe::egui;
 
+/// The switch of each warning reason on Settings > Notifications > Alerts: its title in English and German.
+const ALERT_ROWS: [(AlertKind, &str, &str); 12] = [
+    (AlertKind::PositionMissing, "Trade Position Missing", "Trade-Position fehlt in der TWS"),
+    (AlertKind::QuotesMissing, "Trade Quotes Missing or Outdated", "Kurse eines Trades fehlen oder sind veraltet"),
+    (AlertKind::BeyondStop, "Price Beyond the Stop", "Preis jenseits des Stops"),
+    (AlertKind::DailyProfitTarget, "Daily Profit Target Reached", "Tages-Gewinnziel erreicht"),
+    (AlertKind::IbLinkLost, "TWS Without Connection to IB", "TWS ohne Verbindung zu IB"),
+    (AlertKind::TwsConnectionLost, "TWS Connection Lost", "Verbindung zur TWS verloren"),
+    (AlertKind::ShortExpiringToday, "Short Options Expire Today", "Short-Optionen verfallen heute"),
+    (AlertKind::OverFill, "Exit Filled After the Trade Was Closed", "Exit-Order nach dem Schließen ausgeführt"),
+    (AlertKind::MarginRejection, "Order Rejected for Margin", "Order wegen Margin abgelehnt"),
+    (AlertKind::OrderProblem, "Order Problem on an Open Trade", "Order-Problem bei einem offenen Trade"),
+    (AlertKind::TimedCloseFailed, "Timed Close Not Completed", "Zeitgesteuertes Schließen nicht abgeschlossen"),
+    (AlertKind::ScheduleExpired, "Scheduled Run Expired", "Zeitplan-Lauf ohne Einstieg abgelaufen"),
+];
+
+/// Whether `kind` has its own switch in `ALERT_ROWS`.
+#[cfg(test)]
+pub(super) fn alert_row_exists(kind: AlertKind) -> bool {
+    ALERT_ROWS.iter().any(|(row, _, _)| *row == kind)
+}
+
 impl App {
+    /// One switch per warning reason (`ALERT_ROWS`): off keeps the warning in the log but sends no email or webhook for it.
+    fn alert_reason_rows(&mut self, ui: &mut egui::Ui) {
+        for (kind, en, de) in ALERT_ROWS {
+            let mut on = self.alert_on(kind);
+            setting_row(ui, self.tr(en, de), "", |ui| {
+                toggle_switch(ui, &mut on);
+            });
+            let off = &mut self.settings.alerts_off;
+            if on {
+                off.retain(|key| key != kind.key());
+            } else if !off.iter().any(|key| key == kind.key()) {
+                off.push(kind.key().to_string());
+            }
+        }
+    }
+
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
         // The bar with the save button sits at the bottom, the navigation at the left; the chosen section fills the rest.
         // The status bar and the navigation each sit in a metal frame, like the rest of the page.
@@ -127,6 +166,9 @@ impl App {
     /// The bar at the bottom of the Settings page: whether there are unsaved changes, the version and the Save button.
     fn settings_status_bar(&mut self, ui: &mut egui::Ui) {
         let dirty = self.settings_dirty();
+        let validation_problem = self.validate_entry_risk_settings().err();
+        let problem = self.settings_problem.clone().or(validation_problem).or(self.smtp_secret_problem.clone());
+        let can_save = dirty || problem.is_some();
         ui.horizontal(|ui| {
             let (dot, text) = if dirty {
                 (ORANGE_WARN, self.tr("Unsaved changes", "Nicht gespeicherte Änderungen"))
@@ -139,14 +181,17 @@ impl App {
             if dirty {
                 ui.label(RichText::new(self.tr("You will be asked when you close the app.", "Beim Beenden wirst du gefragt.")).small().color(muted_text()));
             }
+            if let Some(problem) = problem {
+                ui.colored_label(STATUS_ERROR, problem);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let save_label = self.tr("Save Settings", "Einstellungen speichern");
-                let button = if dirty {
+                let button = if can_save {
                     crate::widgets::MetalButton::new(RichText::new(save_label).strong().color(Color32::WHITE)).fill(ACCENT_BLUE)
                 } else {
                     crate::widgets::MetalButton::new(save_label)
                 };
-                if ui.add_sized([180.0, 30.0], button.rounding(8.0)).clicked() {
+                if ui.add_enabled_ui(can_save, |ui| ui.add_sized([180.0, 30.0], button.rounding(8.0))).inner.clicked() {
                     self.save_settings();
                 }
             });
@@ -598,6 +643,7 @@ impl App {
             setting_row(ui, self.tr("% Slippage to Notify", "% Slippage f\u{fc}r Benachrichtigung"), "", |ui| {
                 crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.settings.high_slippage_pct).desired_width(80.0));
             });
+            self.alert_reason_rows(ui);
         });
     }
 
@@ -718,23 +764,19 @@ impl App {
         });
     }
 
-    /// Settings > Market Data. The provider dropdown only ever offers "TWS" - there is no
-    /// other data source (a vendor-hosted feed is not available).
+    /// Settings > Market Data. TWS is the sole source; there is no vendor-hosted feed.
     /// Configure Symbols is a real, user-maintained list (starts empty - no row is ever
     /// invented), and the Dashboard Ticker Display dropdowns only offer symbols actually in it.
     fn market_data_tab(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Market Data Settings - Source", "Marktdaten-Einstellungen - Quelle"));
-            setting_row(ui, self.tr("Market Data Provider", "Marktdaten-Anbieter"), "", |ui| {
-                crate::widgets::metal_combo(ui, |ui| {
-                    egui::ComboBox::from_id_salt("market_data_provider").width(120.0).selected_text(self.settings.market_data_provider.clone()).show_ui(
-                        ui,
-                        |ui| {
-                            ui.selectable_value(&mut self.settings.market_data_provider, "TWS".to_string(), "TWS");
-                        },
-                    )
-                });
-            });
+            ui.label(
+                RichText::new(self.tr(
+                    "Prices are provided by TWS; the required Interactive Brokers market data subscriptions must be active.",
+                    "Die Kurse kommen von der TWS; die erforderlichen Marktdaten-Abonnements bei Interactive Brokers müssen aktiv sein.",
+                ))
+                .color(muted_text()),
+            );
             setting_row(ui, self.tr("Estimate SPX Extended Hours", "SPX au\u{df}erb\u{f6}rsliche Zeiten sch\u{e4}tzen"), "", |ui| {
                 toggle_switch(ui, &mut self.settings.misc_flags.estimate_spx_extended_hours);
             });

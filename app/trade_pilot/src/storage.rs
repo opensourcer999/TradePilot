@@ -299,22 +299,36 @@ pub fn seed_mode_dir(from: &Path, to: &Path) -> io::Result<bool> {
     Ok(copied)
 }
 
-/// Reads and parses `settings.json`, if it exists and is valid. Any failure (missing file, bad
-/// JSON from a future/older format) falls back to `None` so startup always proceeds with the
-/// hardcoded defaults instead of failing to launch over a settings file.
+/// Reads and parses `settings.json`, if it exists and is valid. Missing files use defaults;
+/// unreadable or malformed files are returned as errors so callers can report them and avoid
+/// silently replacing user settings.
 /// The settings of the mode, laid over `defaults` (see `restore_from_text`): a file of an older version keeps every value it has, the
-/// settings it lacks take their default. `None` without a readable settings file.
-pub fn load_settings(live: bool, defaults: &PersistedSettings) -> Option<Restored> {
-    let path = settings_path(live).ok()?;
-    let text = fs::read_to_string(path).ok()?;
-    restore_from_text(&text, defaults).ok()
+/// settings it lacks take their default. `None` when no settings file exists.
+pub fn load_settings(live: bool, defaults: &PersistedSettings) -> Result<Option<Restored>, String> {
+    let path = settings_path(live).map_err(|error| format!("Could not find settings file: {error}"))?;
+    load_settings_file(&path, defaults)
+}
+
+fn load_settings_file(path: &Path, defaults: &PersistedSettings) -> Result<Option<Restored>, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{} could not be read: {error}", path.display())),
+    };
+    restore_from_text(&text, defaults).map(Some).map_err(|error| format!("{} could not be read: {error}", path.display()))
 }
 
 pub fn write_settings(path: &Path, settings: &PersistedSettings) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid settings file path"))?;
     fs::create_dir_all(parent)?;
-    let json = serde_json::to_string_pretty(settings).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    fs::write(path, json)
+    let mut safe_settings = settings.clone();
+    safe_settings.smtp_password.clear();
+    let json = serde_json::to_string_pretty(&safe_settings).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    fs::write(&temporary, json)?;
+    fs::rename(&temporary, path)
 }
 
 pub fn append_log(path: &Path, line: &str) -> io::Result<()> {
@@ -406,7 +420,9 @@ pub fn write_backup(settings: &PersistedSettings) -> io::Result<PathBuf> {
     fs::create_dir_all(&dir)?;
     let timestamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let path = dir.join(backup_file_name(&settings.backup_machine_name, &timestamp));
-    let json = serde_json::to_string_pretty(settings).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut safe_settings = settings.clone();
+    safe_settings.smtp_password.clear();
+    let json = serde_json::to_string_pretty(&safe_settings).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     fs::write(&path, json)?;
     Ok(path)
 }
@@ -481,7 +497,8 @@ pub fn restore_from_text(text: &str, current: &PersistedSettings) -> Result<Rest
         return Err("the current settings cannot be read".to_string());
     };
     let missing: Vec<String> = base.keys().filter(|key| !backup.contains_key(*key)).cloned().collect();
-    let unknown: Vec<String> = backup.keys().filter(|key| !base.contains_key(*key)).cloned().collect();
+    let unknown: Vec<String> =
+        backup.keys().filter(|key| !base.contains_key(*key) && !matches!(key.as_str(), "smtp_password" | "market_data_provider")).cloned().collect();
     let mut merged = base.clone();
     let mut unusable = Vec::new();
     for (key, value) in backup.iter().filter(|(key, _)| base.contains_key(*key)) {
@@ -493,7 +510,14 @@ pub fn restore_from_text(text: &str, current: &PersistedSettings) -> Result<Rest
             unusable.push(key.clone());
         }
     }
-    let settings = serde_json::from_value(serde_json::Value::Object(merged)).map_err(|error| error.to_string())?;
+    let mut settings: PersistedSettings = serde_json::from_value(serde_json::Value::Object(merged)).map_err(|error| error.to_string())?;
+    if let Some(password) = backup.get("smtp_password") {
+        if let Some(password) = password.as_str() {
+            settings.smtp_password = password.to_string();
+        } else {
+            unusable.push("smtp_password".to_string());
+        }
+    }
     Ok(Restored { settings, missing, unknown, unusable })
 }
 
@@ -595,6 +619,62 @@ pub struct StopSafetyFlags {
     pub close_beyond_stop_market_order: bool,
 }
 
+/// A reason for a warning message (email and webhook alike) that the person can switch off in Settings > Notifications, so
+/// that no message goes out they did not want. The warning still goes to the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlertKind {
+    PositionMissing,
+    QuotesMissing,
+    BeyondStop,
+    DailyProfitTarget,
+    IbLinkLost,
+    TwsConnectionLost,
+    ShortExpiringToday,
+    OverFill,
+    MarginRejection,
+    OrderProblem,
+    TimedCloseFailed,
+    ScheduleExpired,
+}
+
+impl AlertKind {
+    /// Every reason, for the check that each has its own switch on the Settings page.
+    #[cfg(test)]
+    pub const ALL: [Self; 12] = [
+        Self::PositionMissing,
+        Self::QuotesMissing,
+        Self::BeyondStop,
+        Self::DailyProfitTarget,
+        Self::IbLinkLost,
+        Self::TwsConnectionLost,
+        Self::ShortExpiringToday,
+        Self::OverFill,
+        Self::MarginRejection,
+        Self::OrderProblem,
+        Self::TimedCloseFailed,
+        Self::ScheduleExpired,
+    ];
+
+    /// The name the reason is kept under in `PersistedSettings::alerts_off`; never changes with the language.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::PositionMissing => "position_missing",
+            Self::QuotesMissing => "quotes_missing",
+            Self::BeyondStop => "beyond_stop",
+            Self::DailyProfitTarget => "daily_profit_target",
+            Self::IbLinkLost => "ib_link_lost",
+            Self::TwsConnectionLost => "tws_connection_lost",
+            Self::ShortExpiringToday => "short_expiring_today",
+            Self::OverFill => "over_fill",
+            Self::MarginRejection => "margin_rejection",
+            Self::OrderProblem => "order_problem",
+            Self::TimedCloseFailed => "timed_close_failed",
+            Self::ScheduleExpired => "schedule_expired",
+        }
+    }
+}
+
 /// The switches of the missing-stop and slippage alerts and the retry on margin rejection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertFlags {
@@ -631,6 +711,8 @@ pub struct PersistedSettings {
     pub smtp_host: String,
     pub smtp_port: String,
     pub smtp_username: String,
+    /// Kept only in memory to migrate existing settings; never serialized.
+    #[serde(default, skip_serializing)]
     pub smtp_password: String,
     pub long_strike_reuse: String,
     pub iron_fly_stop_split_price: String,
@@ -660,8 +742,6 @@ pub struct PersistedSettings {
     /// to 1 wherever it is used.
     #[serde(default)]
     pub risk_max_contracts_live: u32,
-    // Market Data
-    pub market_data_provider: String,
     pub symbol_configs: Vec<SymbolConfig>,
     pub ticker_price_symbol: String,
     pub ticker_delta_symbol: String,
@@ -694,6 +774,10 @@ pub struct PersistedSettings {
     /// The switches of the missing-stop and slippage alerts and the retry on margin rejection.
     #[serde(flatten)]
     pub alert_flags: AlertFlags,
+    /// The warning reasons switched off (`AlertKind::key`): no email or webhook goes out for them. A settings file from before
+    /// this existed has none, so every reason stays on as it was.
+    #[serde(default)]
+    pub alerts_off: Vec<String>,
 }
 
 /// Replaces the stored copy of `trade` (same day, order, trade type and strikes) in the database
@@ -914,9 +998,26 @@ mod tests {
         let settings = sample_settings();
         write_settings(&path, &settings).unwrap();
         let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("hunter2"), "SMTP credentials are never written to settings files");
         let reloaded: PersistedSettings = serde_json::from_str(&text).unwrap();
-        assert!(reloaded == settings);
+        assert_eq!(reloaded.smtp_password, "");
+        assert!(PersistedSettings { smtp_password: String::new(), ..settings.clone() } == reloaded);
+        let updated = PersistedSettings { tws_port: "7496".to_string(), ..settings };
+        write_settings(&path, &updated).unwrap();
+        assert_eq!(serde_json::from_str::<PersistedSettings>(&fs::read_to_string(&path).unwrap()).unwrap().tws_port, "7496");
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn settings_loading_distinguishes_a_missing_file_from_a_corrupt_one() {
+        let folder = crate::test_support::TempDir::new("settings-load");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.json");
+        assert!(load_settings_file(&path, &sample_settings()).unwrap().is_none());
+        fs::write(&path, "{").unwrap();
+        let error = load_settings_file(&path, &sample_settings()).err().unwrap();
+        assert!(error.contains("settings.json could not be read"));
+        assert_ne!(error, "");
     }
 
     #[test]
@@ -925,7 +1026,17 @@ mod tests {
         let text = serde_json::to_string(&settings).unwrap();
         let restored = restore_from_text(&text, &PersistedSettings { tws_port: "1".into(), ..settings.clone() }).unwrap();
         assert!(restored.exact());
-        assert!(restored.settings == settings, "every value comes from the backup");
+        assert!(restored.settings == PersistedSettings { smtp_password: String::new(), ..settings }, "every serialized value comes from the backup");
+    }
+
+    #[test]
+    fn a_legacy_backup_password_is_loaded_for_credential_store_migration_but_not_reserialized() {
+        let mut backup = serde_json::to_value(sample_settings()).unwrap();
+        backup["smtp_password"] = serde_json::Value::String("legacy-secret".to_string());
+        let restored = restore_from_text(&backup.to_string(), &sample_settings()).unwrap();
+        assert_eq!(restored.settings.smtp_password, "legacy-secret");
+        assert!(!restored.unknown.contains(&"smtp_password".to_string()));
+        assert!(!serde_json::to_string(&restored.settings).unwrap().contains("legacy-secret"));
     }
 
     #[test]
@@ -1006,7 +1117,6 @@ mod tests {
             risk_max_daily_loss: "750".to_string(),
             risk_max_orders_per_minute: "6".to_string(),
             risk_max_contracts_live: 1,
-            market_data_provider: "TWS".to_string(),
             symbol_configs: vec![SymbolConfig {
                 symbol: "SPX".to_string(),
                 required_dtes: "0".to_string(),
@@ -1022,6 +1132,7 @@ mod tests {
             close_beyond_stop_pct: "10".to_string(),
             close_beyond_stop_wait_seconds: "10".to_string(),
             alert_flags: AlertFlags { missing_stop_notifications_enabled: true, high_slippage_notifications_enabled: true, retry_on_margin_rejection: false },
+            alerts_off: Vec::new(),
             high_slippage_pct: "100".to_string(),
             backup_machine_name: "TESTHOST".to_string(),
             lang: Lang::De,

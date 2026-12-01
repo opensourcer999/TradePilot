@@ -81,6 +81,8 @@ use it at your own risk.
   set number of new orders per minute (default 10). Orders that close or protect a position
   are never held up.
 - While TWS has no connection to IB (message 1100) nothing is sent: the windows that send an order say why and grey out their send button.
+- TWS API connections are accepted only on localhost or a loopback IP because the protocol is unencrypted. For remote TWS, use a local SSH/VPN port forward and connect to localhost.
+- Invalid risk-limit values block new entries instead of silently turning a limit off. SMTP passwords are stored in the operating system's credential store and are excluded from settings files and backups.
 - Immediate transmission is off by default; a confirmation window shows account, legs,
   limit and quantity before anything is sent. An order held in TWS for review is never
   changed or cancelled by TradePilot.

@@ -73,30 +73,43 @@ impl ChainSymbol {
     }
 }
 
-/// The underlying's own quote contract (its security type and live-quote exchanges).
-pub fn underlying_contract(symbol: &str) -> IbContract {
-    let (sec_type, exchange) = match symbol {
-        "SPX" | "XSP" => ("IND", "CBOE"),
-        "RUT" => ("IND", "RUSSELL"),
-        "NDX" => ("IND", "NASDAQ"),
-        _ => ("STK", "SMART"),
-    };
-    IbContract {
-        symbol: symbol.to_string(),
-        sec_type: sec_type.to_string(),
-        exchange: exchange.to_string(),
-        currency: "USD".to_string(),
-        ..IbContract::default()
+/// The underlying index's own security type and quote exchange - the handful this app follows by name; every
+/// other symbol is a US-listed stock. Its *options* are a separate question (`option_exchange_currency`): SPX/RUT/NDX
+/// options still clear through SMART in USD even though the index itself quotes on CBOE/RUSSELL/NASDAQ.
+fn underlying_market(symbol: &str) -> Option<(&'static str, &'static str)> {
+    match symbol {
+        "SPX" | "XSP" => Some(("IND", "CBOE")),
+        "RUT" => Some(("IND", "RUSSELL")),
+        "NDX" => Some(("IND", "NASDAQ")),
+        "DAX" => Some(("IND", "EUREX")),
+        _ => None,
     }
+}
+
+/// The exchange and currency of `symbol`'s *options* - SMART/USD, except for the non-US-dollar indices
+/// `strategy::trade_entry::index_exchange_currency` knows by name (DAX, say), whose options do not clear through
+/// SMART at all. Without this, a position imported from TWS on one of them gets its orders and quote requests
+/// built as if it were a US stock, which TWS answers with nothing (see `App::check_missing_quotes`'s "Trade Quotes
+/// Missing").
+fn option_exchange_currency(symbol: &str) -> (&'static str, &'static str) {
+    strategy::trade_entry::index_exchange_currency(symbol).unwrap_or(("SMART", "USD"))
+}
+
+/// The underlying's own quote contract (its security type and live-quote exchange).
+pub fn underlying_contract(symbol: &str) -> IbContract {
+    let (sec_type, exchange) = underlying_market(symbol).unwrap_or(("STK", "SMART"));
+    let currency = if sec_type == "IND" { option_exchange_currency(symbol).1 } else { "USD" };
+    IbContract { symbol: symbol.to_string(), sec_type: sec_type.to_string(), exchange: exchange.to_string(), currency: currency.to_string(), ..IbContract::default() }
 }
 
 /// The contract-details lookup that returns every option of `symbol` expiring on `expiry`.
 pub fn option_chain_lookup(symbol: &str, expiry: &str) -> IbContract {
+    let (exchange, currency) = option_exchange_currency(symbol);
     IbContract {
         symbol: symbol.to_string(),
         sec_type: "OPT".to_string(),
-        exchange: "SMART".to_string(),
-        currency: "USD".to_string(),
+        exchange: exchange.to_string(),
+        currency: currency.to_string(),
         last_trade_date_or_contract_month: expiry.to_string(),
         ..IbContract::default()
     }
@@ -155,6 +168,7 @@ impl OptionContract {
 
     /// The live-quote request for this option.
     pub fn market_data_contract(&self) -> IbContract {
+        let (exchange, currency) = option_exchange_currency(&self.symbol);
         IbContract {
             con_id: self.con_id,
             symbol: self.symbol.clone(),
@@ -162,8 +176,8 @@ impl OptionContract {
             last_trade_date_or_contract_month: self.expiry.clone(),
             strike: self.strike,
             right: self.right.clone(),
-            exchange: "SMART".to_string(),
-            currency: "USD".to_string(),
+            exchange: exchange.to_string(),
+            currency: currency.to_string(),
             ..IbContract::default()
         }
     }

@@ -4,6 +4,7 @@
 //! this looks at the state of the app, logs, and sends the mails of `trade_mail`.
 
 use super::{live_legs, mask_account, profit_summary, App, Decimal, Duration, Instant, RunStatus, StoredTrade};
+use crate::storage::AlertKind;
 use crate::trade_mail;
 use crate::watch::{beyond_stop, beyond_stop_percent, far_beyond_stop, profit_target_total};
 
@@ -66,7 +67,7 @@ impl App {
         }
         if !problems.is_empty() {
             self.log(&format!("WARNING: Trade Position Missing: {}", problems.join("; ")));
-            self.notify_trade_mail(&trade_mail::position_gone(&problems), true, true);
+            self.notify_alert(AlertKind::PositionMissing, &trade_mail::position_gone(&problems));
         }
     }
 
@@ -82,7 +83,7 @@ impl App {
         if self.watch.sustained.fire("ib-link", self.session.ib_link_lost, now, IB_LINK_HOLD, REPEAT_PAUSE) {
             let minutes = IB_LINK_HOLD.as_secs() / 60;
             self.log(&format!("WARNING: TWS has had no connection to IB for {minutes} minute(s) or more - no order is sent until it is back"));
-            self.notify_trade_mail(&trade_mail::ib_link_lost(minutes), true, true);
+            self.notify_alert(AlertKind::IbLinkLost, &trade_mail::ib_link_lost(minutes));
         }
     }
 
@@ -118,7 +119,7 @@ impl App {
             }
         }
         self.save_schedule_runs();
-        self.notify_trade_mail(&trade_mail::daily_profit_target(total, target), true, true);
+        self.notify_alert(AlertKind::DailyProfitTarget, &trade_mail::daily_profit_target(total, target));
     }
 
     /// "Trade Beyond Stop": an open credit trade whose closing bid is above its stop for a minute although the stop has
@@ -142,7 +143,7 @@ impl App {
         }
         if !problems.is_empty() {
             self.log(&format!("WARNING: Trade Beyond Stop: {}", problems.join("; ")));
-            self.notify_trade_mail(&trade_mail::beyond_stop(&problems), true, true);
+            self.notify_alert(AlertKind::BeyondStop, &trade_mail::beyond_stop(&problems));
         }
         self.close_beyond_stop(&trades, now);
     }
@@ -219,7 +220,7 @@ impl App {
         let active = session_old && !unpriced.is_empty();
         if self.watch.sustained.fire("quotes", active, now, QUOTES_HOLD, REPEAT_PAUSE) {
             self.log(&format!("WARNING: Trade Quotes Missing or Outdated: {}", unpriced.join("; ")));
-            self.notify_trade_mail(&trade_mail::quotes_missing(&unpriced), true, true);
+            self.notify_alert(AlertKind::QuotesMissing, &trade_mail::quotes_missing(&unpriced));
         }
     }
 
@@ -266,7 +267,7 @@ impl App {
         let texts: Vec<String> = found.iter().map(|(_, line)| line.clone()).collect();
         self.watch.short_reported.extend(found.into_iter().map(|(id, _)| id));
         self.log(&format!("WARNING: {}", texts.join("; ")));
-        self.notify_trade_mail(&trade_mail::open_short(&texts), true, true);
+        self.notify_alert(AlertKind::ShortExpiringToday, &trade_mail::open_short(&texts));
     }
 
     /// An exit order of a trade that is already closed filled: the contracts were closed twice ("over fill"). Only when
@@ -288,7 +289,7 @@ impl App {
             trade.qty
         );
         self.log(&format!("WARNING: Over Fill: {line}"));
-        self.notify_trade_mail(&trade_mail::over_fill(&[line]), true, true);
+        self.notify_alert(AlertKind::OverFill, &trade_mail::over_fill(&[line]));
     }
 
     /// An error TWS reports for an order of this app: a margin rejection of an entry (scheduled or not) is mailed, and so
@@ -307,7 +308,7 @@ impl App {
         if is_margin_message(message) {
             let entry = sent.and_then(|(_, run)| run).map(|run| format!("Schedule run {run}"));
             self.log(&format!("WARNING: margin rejection of order {order_id}: {text}"));
-            self.notify_trade_mail(&trade_mail::margin_issue(entry.as_deref(), &mask_account(&account), &text), true, true);
+            self.notify_alert(AlertKind::MarginRejection, &trade_mail::margin_issue(entry.as_deref(), &mask_account(&account), &text));
             // Only a rejection ends the order; a margin warning leaves it working, and acting on it would send a second order.
             if code == ORDER_REJECTED {
                 self.close_on_stop_margin_rejection(order_id);
@@ -317,7 +318,7 @@ impl App {
             if is_order_failure(code) {
                 let line = format!("{label}: order {order_id} - {text}");
                 self.log(&format!("WARNING: Order Processing Error: {line}"));
-                self.notify_trade_mail(&trade_mail::processing_error(&[line]), true, true);
+                self.notify_alert(AlertKind::OrderProblem, &trade_mail::processing_error(&[line]));
             }
         }
     }

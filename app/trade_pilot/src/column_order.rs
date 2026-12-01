@@ -132,6 +132,14 @@ pub fn resized(left: f32, right: f32, delta: f32) -> (f32, f32) {
     (left + delta, right - delta)
 }
 
+/// Whether the person has sized at least one column of `table` by hand. At the table's own, default widths there is
+/// nothing to protect from `visible_columns` dropping a column on its own; once a width is the person's, dropping one
+/// anyway would undo a choice they made on purpose (see `table_core`).
+#[must_use]
+pub fn has_custom_widths(table: &str) -> bool {
+    with_layouts(|map| map.get(table).is_some_and(|layout| !layout.widths.is_empty()))
+}
+
 /// The order of the columns of `table` (indexes into its `keys`) and the weight of each column (by index into `keys`): the one
 /// the person set, else its own from `defaults`.
 #[must_use]

@@ -38,6 +38,21 @@ fn a_row_shows_no_value_once_tws_reports_no_position_left_for_its_trade() {
 }
 
 #[test]
+fn a_leg_con_id_stored_as_zero_is_fixed_from_its_own_execution_or_the_chain() {
+    let (mut app, _commands) = connected_app();
+    let mut trade = stored_put_spread();
+    trade.order_id = 10;
+    trade.short_put = Some(StoredLeg { con_id: 0, strike: "6650".into() });
+    trade.long_put = Some(StoredLeg { con_id: 0, strike: "6640".into() });
+    app.trades_stored.push(trade);
+    app.exec_history.push(StoredExecution { strike: 6650.0, ..opening_execution(11, "SLD", 1.00) });
+    app.chains.contracts.push(quoted_option(12, "P", 6640.0, 0.70, 0.80, -0.11));
+    app.refresh_trades(Instant::now(), true);
+    let trade = &app.trades_stored[0];
+    assert_eq!((trade.short_put.as_ref().unwrap().con_id, trade.long_put.as_ref().unwrap().con_id), (11, 12));
+}
+
+#[test]
 fn a_row_of_the_trade_list_knows_its_stored_trade_so_a_click_can_select_it_for_closing() {
     let (mut app, _commands) = connected_app();
     let open = |strikes: &str, status: &str| StoredTrade { strikes: strikes.into(), status: status.into(), ..stored_put_spread() };
@@ -103,6 +118,67 @@ fn a_notification_email_that_cannot_be_sent_says_why_in_the_log_and_on_the_setti
     app.poll_tws();
     assert!(app.log_lines.iter().any(|l| l.contains("port 465 uses TLS from the start: switch STARTTLS off")), "{:?}", app.log_lines);
     assert!(app.ui_state.mail_status.as_deref().is_some_and(|s| s.contains("switch STARTTLS off")));
+}
+
+#[test]
+fn a_warning_reason_switched_off_sends_nothing_but_one_switched_on_still_does() {
+    let (mut app, _commands) = connected_app();
+    // No recipient: every attempt to send leaves a "NOT sent" line, so an attempt can be told from none.
+    app.settings.notification_email = String::new();
+    let mail = crate::trade_mail::quotes_missing(&["DAX PutSpread 24700/24100 P: no current quote".to_string()]);
+    let attempted = |app: &App| app.log_lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade cannot be valued\")"));
+
+    app.settings.alerts_off = vec![crate::storage::AlertKind::QuotesMissing.key().to_string()];
+    app.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
+    app.poll_tws();
+    assert!(!attempted(&app), "switched off: no email may be tried: {:?}", app.log_lines);
+    assert!(app.log_lines.iter().any(|l| l.contains("No message sent for \"ALERT: Open trade cannot be valued\"")), "{:?}", app.log_lines);
+
+    // Another reason is not touched by it.
+    app.notify_alert(crate::storage::AlertKind::PositionMissing, &crate::trade_mail::position_gone(&["x".to_string()]));
+    app.poll_tws();
+    assert!(app.log_lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade not in the TWS positions\")")));
+
+    app.settings.alerts_off.clear();
+    app.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
+    app.poll_tws();
+    assert!(attempted(&app), "switched on again: sent as before: {:?}", app.log_lines);
+}
+
+#[test]
+fn a_euro_trade_is_left_out_of_the_dollar_figures_and_shown_on_a_line_of_its_own() {
+    let (mut app, _commands) = connected_app();
+    let dax = StoredTrade {
+        symbol: "DAX".into(),
+        strikes: "24700/24100 P".into(),
+        order_id: -2,
+        multiplier: 5,
+        price_open: Decimal::new(6332, 2),
+        short_put: Some(StoredLeg { con_id: 816_672_200, strike: "24700".into() }),
+        long_put: Some(StoredLeg { con_id: 816_672_119, strike: "24100".into() }),
+        ..stored_put_spread()
+    };
+    app.trades_stored = vec![stored_put_spread(), dax];
+    app.refresh_trades(Instant::now(), true);
+    let figures = app.dashboard_figures();
+    // The SPX spread alone: 1.00 x 2 x 100 = $200; the 316.60 EUR of the DAX spread is not added to it.
+    assert_eq!(figures.premium_sold, "$200.00");
+    assert_eq!(figures.trade_count, 2, "both are credit trades of today");
+    assert_eq!(figures.foreign_sold, ["+ 633.20 EUR (DAX)"], "63.32 x 2 contracts x 5");
+    assert_eq!(figures.foreign_profit.len(), 1);
+    assert!(figures.foreign_profit[0].starts_with("EUR (DAX): Open - "), "{:?}", figures.foreign_profit);
+}
+
+#[test]
+fn every_warning_reason_has_its_own_switch_on_the_settings_page() {
+    let keys: Vec<&str> = crate::storage::AlertKind::ALL.iter().map(|kind| kind.key()).collect();
+    let mut unique = keys.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), keys.len(), "no two reasons share a stored key");
+    for kind in crate::storage::AlertKind::ALL {
+        assert!(super::super::settings_page::alert_row_exists(kind), "{kind:?} has no switch on the Settings page");
+    }
 }
 
 #[test]
@@ -336,7 +412,8 @@ fn instant_order_fetch_resolves_indices_on_their_own_exchange() {
     assert_eq!(underlying_lookup_exchange("SPX", "IND", "SMART"), "CBOE");
     assert_eq!(underlying_lookup_exchange("rut", "IND", "SMART"), "RUSSELL");
     assert_eq!(underlying_lookup_exchange("NDX", "IND", "SMART"), "NASDAQ");
-    assert_eq!(underlying_lookup_exchange("DAX", "IND", "SMART"), "", "unknown index: any exchange");
+    assert_eq!(underlying_lookup_exchange("DAX", "IND", "SMART"), "EUREX", "DAX is now a known index");
+    assert_eq!(underlying_lookup_exchange("FTSE", "IND", "SMART"), "", "unknown index: any exchange");
     assert_eq!(underlying_lookup_exchange("AAPL", "STK", "CBOE"), "SMART");
     assert_eq!(underlying_lookup_exchange("ES", "FUT", "GLOBEX"), "GLOBEX");
 }

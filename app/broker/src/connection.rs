@@ -40,15 +40,19 @@ pub fn connect_to_tws(sender: mpsc::Sender<TwsEvent>, commands: mpsc::Receiver<T
     });
 }
 
-/// The host and port of the settings, checked: an empty host or a port that is no number from 1 to 65535 is an error with the reason.
+/// The host and port of the settings, checked: only localhost or a loopback IP and a port from 1 to 65535 are accepted.
 ///
 /// # Errors
 ///
-/// The reason as text when the host is empty or the port is no number from 1 to 65535.
+/// The reason as text when the host is not local or the port is no number from 1 to 65535.
 pub fn parse_tws_endpoint(host: &str, port: &str) -> Result<(String, u16), String> {
     let host = host.trim();
     if host.is_empty() {
         return Err("Enter a TWS host or IP address".into());
+    }
+    let local_address = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback());
+    if !local_address {
+        return Err("TWS must use localhost or a loopback IP; use a local VPN/SSH tunnel for remote TWS".into());
     }
     let port = port.trim().parse::<u16>().ok().filter(|port| *port != 0).ok_or_else(|| "Enter a valid port from 1 to 65535".to_string())?;
     Ok((host.to_string(), port))
@@ -70,9 +74,15 @@ pub fn parse_client_id(text: &str) -> Result<i32, String> {
 
 /// Connects to TWS and does the API handshake; the stream and TWS's server version.
 fn open_tws_stream(host: &str, port: u16, sender: &mpsc::Sender<TwsEvent>) -> Result<(TcpStream, u32), String> {
-    let address: SocketAddr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or_else(|| "TWS host did not resolve".to_string())?;
+    let (host, _) = parse_tws_endpoint(host, &port.to_string())?;
+    let address: SocketAddr = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .find(|address| address.ip().is_loopback())
+        .ok_or_else(|| "TWS host did not resolve to a loopback address".to_string())?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(4)).map_err(|e| format!("Cannot connect to TWS at {address}: {e}"))?;
     stream.set_read_timeout(Some(Duration::from_millis(250))).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(Duration::from_secs(4))).map_err(|e| e.to_string())?;
     let _ = sender.send(TwsEvent::Log(format!("TCP connected to {address}; negotiating TWS API")));
 
     let mut handshake = b"API\0".to_vec();
@@ -463,10 +473,7 @@ pub fn tws_session_at(
     while !stop.load(Ordering::Relaxed) {
         while let Ok(command) = commands.try_recv() {
             let is_market_data_request = matches!(command, TwsCommand::RequestMarketData { .. });
-            let result = send_command(&mut stream, server_version_num, command);
-            if let Err(error) = result {
-                let _ = sender.send(TwsEvent::Log(format!("Could not send TWS command: {error}")));
-            }
+            send_command(&mut stream, server_version_num, command).map_err(|error| format!("Could not send TWS command: {error}"))?;
             if is_market_data_request {
                 // A real TWS session silently ignored some of several reqMktData sent back-to-back
                 // (no tickReqParams, no data, no error); spacing

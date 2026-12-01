@@ -977,6 +977,10 @@ pub struct App {
 
     // Settings persistence (see `settings_path`, `save_settings`, `settings_dirty`).
     settings_saved: PersistedSettings,
+    /// Settings problems are shown in Settings and prevent orders until explicitly corrected and saved.
+    settings_problem: Option<String>,
+    /// SMTP credential-store errors are surfaced in Settings without blocking unrelated trades.
+    smtp_secret_problem: Option<String>,
 
     // Trade Templates page (see `storage::TradeTemplate`). Persisted immediately to
     // `templates.json` on every change rather than tracked as "dirty", unlike Settings.
@@ -1222,7 +1226,6 @@ fn blank_saved_settings() -> PersistedSettings {
         risk_max_daily_loss: String::new(),
         risk_max_orders_per_minute: String::new(),
         risk_max_contracts_live: 0,
-        market_data_provider: String::new(),
         symbol_configs: Vec::new(),
         ticker_price_symbol: String::new(),
         ticker_delta_symbol: String::new(),
@@ -1230,6 +1233,7 @@ fn blank_saved_settings() -> PersistedSettings {
         close_beyond_stop_pct: String::new(),
         close_beyond_stop_wait_seconds: String::new(),
         alert_flags: AlertFlags { missing_stop_notifications_enabled: false, high_slippage_notifications_enabled: false, retry_on_margin_rejection: false },
+        alerts_off: Vec::new(),
         high_slippage_pct: String::new(),
         backup_machine_name: String::new(),
         lang: Lang::En,
@@ -1265,6 +1269,10 @@ struct DashboardFigures {
     delta: f64,
     delta_symbol: String,
     sweep: Option<f64>,
+    /// Today's P/L of the trades in another currency than dollars, a line per currency (they are not in the dollar figures).
+    foreign_profit: Vec<String>,
+    /// The premium those trades sold, a line per currency.
+    foreign_sold: Vec<String>,
 }
 
 /// The question under the confirmation of a trade and its two buttons: whether "Send now" or "Cancel" was clicked. `blocked` is
@@ -1339,7 +1347,6 @@ fn default_settings() -> PersistedSettings {
         risk_max_daily_loss: "1000".to_string(),
         risk_max_orders_per_minute: "10".to_string(),
         risk_max_contracts_live: 1,
-        market_data_provider: "TWS".to_string(),
         symbol_configs: Vec::new(),
         ticker_price_symbol: String::new(),
         ticker_delta_symbol: String::new(),
@@ -1347,6 +1354,7 @@ fn default_settings() -> PersistedSettings {
         close_beyond_stop_pct: "10".to_string(),
         close_beyond_stop_wait_seconds: "10".to_string(),
         alert_flags: AlertFlags { missing_stop_notifications_enabled: true, high_slippage_notifications_enabled: true, retry_on_margin_rejection: false },
+        alerts_off: Vec::new(),
         high_slippage_pct: "100".to_string(),
         // The real local computer name (the same name Windows shows),
         // not a placeholder string - falls back to empty only if the OS genuinely has none.
@@ -1780,6 +1788,8 @@ impl App {
 
             // Overwritten below once the real starting values above are known / loaded from disk.
             settings_saved: blank_saved_settings(),
+            settings_problem: None,
+            smtp_secret_problem: None,
 
             templates: Vec::new(),
             templates_load_problem: None,
@@ -1792,8 +1802,8 @@ impl App {
         // Load persisted settings (if any) over the hardcoded defaults above, then take the
         // post-load snapshot as the "saved" baseline so the UI doesn't start up flagged dirty.
         // Tests start from the defaults: they must not read, and so not use, the real settings of the machine.
-        if let Some(loaded) = load_settings(trading_live, &default_settings()).filter(|_| !cfg!(test)) {
-            app.apply_loaded_settings(loaded);
+        if !cfg!(test) {
+            app.load_persisted_settings(trading_live);
         }
         app.settings_saved = app.current_settings();
         app.refresh_trades(app.clock.instant(), true);
@@ -1892,6 +1902,61 @@ impl App {
         self.apply_settings(loaded.settings);
     }
 
+    fn load_persisted_settings(&mut self, live: bool) {
+        match load_settings(live, &default_settings()) {
+            Ok(Some(loaded)) => self.apply_loaded_settings(loaded),
+            Ok(None) => {}
+            Err(error) => {
+                self.settings_problem = Some(error.clone());
+                self.log(&format!("WARNING: {error}"));
+            }
+        }
+        self.restore_smtp_credential();
+    }
+
+    /// Loads the SMTP secret from the OS credential store, migrating it from legacy settings when present.
+    fn restore_smtp_credential(&mut self) {
+        let legacy_password = self.settings.smtp_password.clone();
+        if legacy_password.is_empty() && self.settings.smtp_username.trim().is_empty() {
+            return;
+        }
+        match crate::secrets::smtp_password(self.link.trading_live) {
+            Ok(Some(password)) => {
+                self.settings.smtp_password = password;
+                if !legacy_password.is_empty() {
+                    self.sanitize_legacy_smtp_password();
+                }
+            }
+            Ok(None) if !legacy_password.is_empty() => match crate::secrets::set_smtp_password(self.link.trading_live, &legacy_password) {
+                Ok(()) => {
+                    self.settings.smtp_password = legacy_password;
+                    self.sanitize_legacy_smtp_password();
+                }
+                Err(error) => {
+                    self.smtp_secret_problem = Some(error.clone());
+                    if !legacy_password.is_empty() {
+                        self.settings_problem = Some(error.clone());
+                    }
+                    self.log(&error);
+                }
+            },
+            Ok(None) => self.settings.smtp_password.clear(),
+            Err(error) => {
+                self.smtp_secret_problem = Some(error.clone());
+                self.log(&error);
+            }
+        }
+    }
+
+    fn sanitize_legacy_smtp_password(&mut self) {
+        let result = settings_path(self.link.trading_live).and_then(|path| write_settings(&path, &self.current_settings()));
+        if let Err(error) = result {
+            let message = format!("SMTP password was migrated, but the settings file could not be sanitized: {error}");
+            self.settings_problem = Some(message.clone());
+            self.log(&message);
+        }
+    }
+
     /// True while the live Settings-page values differ from what's actually on disk.
     fn settings_dirty(&self) -> bool {
         self.current_settings() != self.settings_saved
@@ -1903,13 +1968,37 @@ impl App {
         if cfg!(test) {
             return;
         }
+        if let Err(error) = self.validate_entry_risk_settings() {
+            self.settings_problem = Some(error.clone());
+            self.log(&format!("Cannot save settings: {error}"));
+            return;
+        }
         let snapshot = self.current_settings();
-        match settings_path(self.link.trading_live).and_then(|path| write_settings(&path, &snapshot)) {
+        let credential_changed = !snapshot.smtp_password.is_empty() || (!self.settings_saved.smtp_password.is_empty() && snapshot.smtp_password.is_empty());
+        let credential_result = if credential_changed { crate::secrets::set_smtp_password(self.link.trading_live, &snapshot.smtp_password) } else { Ok(()) };
+        let settings_result = settings_path(self.link.trading_live).and_then(|path| write_settings(&path, &snapshot));
+        match settings_result {
             Ok(()) => {
-                self.settings_saved = snapshot;
+                let mut saved_snapshot = snapshot;
+                if let Err(error) = credential_result {
+                    self.smtp_secret_problem = Some(error.clone());
+                    saved_snapshot.smtp_password.clone_from(&self.settings_saved.smtp_password);
+                    self.log(&error);
+                } else {
+                    self.smtp_secret_problem = None;
+                }
+                self.settings_saved = saved_snapshot;
+                self.settings_problem = None;
                 self.log("Settings saved");
             }
-            Err(error) => self.log(&format!("Cannot save settings: {error}")),
+            Err(error) => {
+                if let Err(secret_error) = credential_result {
+                    self.smtp_secret_problem = Some(secret_error.clone());
+                    self.log(&secret_error);
+                }
+                self.settings_problem = Some(format!("Cannot save settings: {error}"));
+                self.log(&format!("Cannot save settings: {error}"));
+            }
         }
     }
 
@@ -1986,20 +2075,32 @@ impl App {
         if live == self.link.trading_live {
             return;
         }
+        if self.shot.is_none() && !cfg!(test) {
+            if !live {
+                seed_paper_mode();
+            }
+            match load_settings(live, &default_settings()) {
+                Ok(_) => {}
+                Err(error) => {
+                    self.settings_problem = Some(error.clone());
+                    self.log(&format!("Could not switch trading mode: {error}"));
+                    return;
+                }
+            }
+        }
         if let Some(stop) = &self.session.stop {
             stop.store(true, Ordering::Relaxed);
         }
         self.link.trading_live = live;
+        self.settings = default_settings();
+        self.settings_problem = None;
         if self.shot.is_none() {
-            if !live {
-                seed_paper_mode();
-            }
             if let Err(error) = write_trading_mode(live) {
                 self.log(&format!("Could not save the Live/Paper mode: {error}"));
             }
         }
-        if let Some(loaded) = load_settings(live, &default_settings()) {
-            self.apply_loaded_settings(loaded);
+        if !cfg!(test) {
+            self.load_persisted_settings(live);
         }
         self.settings_saved = self.current_settings();
         self.load_mode_templates(live);
@@ -2849,7 +2950,7 @@ impl App {
         if let MaintainConnectionAction::Reconnect { notify } = self.maintain_connection_due(self.clock.instant(), self.market_is_open()) {
             self.log("Broker Disconnected. Resume Connection.");
             self.connect_tws("Maintain Connection");
-            if notify {
+            if notify && self.alert_on(crate::storage::AlertKind::TwsConnectionLost) {
                 self.notify_trade_event(
                     "ALERT: TWS connection lost",
                     "TradePilot is unable to connect to IB. We highly recommend restarting TradePilot and reconnecting to your brokerage.",
@@ -3169,12 +3270,13 @@ impl App {
                     order_id: crate::trade_rebuild::trade_ref(t.order_id),
                     expiry: format_date(&t.expiry),
                     dte: dte_text(&t.expiry, &today),
-                    kind: t.trade_type.clone(),
+                    kind: format!("{} {}", t.symbol, t.trade_type),
                     status: t.status.clone(),
                     strikes: t.strikes.clone(),
                     qty: t.qty.to_string(),
                     open: if t.entry_unknown { "?".to_string() } else { money(price_open) },
                     underlying_open: money(t.underlying_price_open),
+                    underlying_now: money(self.underlying_price(&t.symbol).and_then(dec)),
                     stop: money(t.stop_now()),
                     stop_note: crate::reconcile::stop_coverage(t, &self.exit_coverage.remaining).map(|(covered, held)| {
                         format!(
@@ -3211,9 +3313,71 @@ impl App {
         self.check_timed_exits(self.clock.new_york());
         self.check_profit_target_cancels(self.clock.new_york());
         self.check_stop_coverage();
+        self.backfill_leg_con_ids();
         self.check_closed_positions();
+        self.backfill_underlying_price_open();
         self.daily_csv_tick();
         self.trades_today = self.trades_stored.iter().filter_map(|t| self.record_of(t)).collect();
+    }
+
+    /// Fixes a leg whose contract id was stored as 0 (the option chain had not loaded that strike yet when an Instant Order trade was
+    /// recorded, before `on_instant_order_status` started trying `exec_history` first) - tried once more from the trade's own
+    /// execution, then its chain, each time this runs, until one of them has it. Without this, `position_gone` never finds a position
+    /// for leg 0 and the trade is reported closed forever.
+    fn backfill_leg_con_ids(&mut self) {
+        let needs_fix = |t: &StoredTrade| {
+            t.is_open() && [&t.short_put, &t.long_put, &t.short_call, &t.long_call].into_iter().flatten().any(|leg| leg.con_id == 0)
+        };
+        if !self.trades_stored.iter().any(needs_fix) {
+            return;
+        }
+        let path = trades_path(self.link.trading_live);
+        for index in 0..self.trades_stored.len() {
+            let Some(trade) = self.trades_stored.get(index) else { continue };
+            if !needs_fix(trade) {
+                continue;
+            }
+            let mut updated = trade.clone();
+            let mut changed = false;
+            for (leg, right) in
+                [(&mut updated.short_put, "P"), (&mut updated.long_put, "P"), (&mut updated.short_call, "C"), (&mut updated.long_call, "C")]
+            {
+                let Some(leg) = leg else { continue };
+                if leg.con_id != 0 {
+                    continue;
+                }
+                let Some(strike) = leg.strike.parse::<f64>().ok() else { continue };
+                let con_id = self
+                    .exec_history
+                    .iter()
+                    .find(|e| e.order_id == trade.order_id && e.sec_type == "OPT" && e.right == right && (e.strike - strike).abs() < 1e-9)
+                    .map(|e| e.con_id)
+                    .or_else(|| {
+                        self.chains
+                            .contracts
+                            .iter()
+                            .find(|c| c.symbol == trade.symbol && c.expiry == trade.expiry && c.right == right && (c.strike - strike).abs() < 1e-9)
+                            .map(|c| c.con_id)
+                    });
+                if let Some(con_id) = con_id.filter(|id| *id != 0) {
+                    leg.con_id = con_id;
+                    changed = true;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            if !cfg!(test) {
+                if let Err(error) = path.as_ref().map_err(std::string::ToString::to_string).and_then(|p| update_trade(p, &updated).map_err(|e| e.to_string())) {
+                    self.log(&format!("Could not save the contract id of {}: {error}", updated.label()));
+                    continue;
+                }
+            }
+            self.log(&format!("Fixed the missing contract id of {}", updated.label()));
+            if let Some(slot) = self.trades_stored.get_mut(index) {
+                *slot = updated;
+            }
+        }
     }
 
     /// Finds open trades TWS reports no position left for in any leg, closed by a fill this app neither placed nor tracks as one of
@@ -3227,13 +3391,27 @@ impl App {
             return;
         }
         let mut gone: Vec<(usize, StoredTrade, Option<Decimal>)> = Vec::new();
+        let mut diagnostics: Vec<String> = Vec::new();
         for (index, trade) in self.trades_stored.iter().enumerate() {
             if self.position_gone(trade) {
+                if !self.position_gone_warned.contains(&trade.key()) {
+                    let wanted: Vec<i32> = trade_exit::close_legs(trade).iter().map(|l| l.con_id).collect();
+                    let same_account: Vec<(String, f64)> =
+                        self.positions.iter().filter(|p| p.account == trade.account && p.security_type == "OPT").map(|p| (p.contract_id.clone(), p.quantity)).collect();
+                    diagnostics.push(format!(
+                        "DIAG position_gone for {} (account {:?}): wanted con_ids {wanted:?}, TWS option positions on this account: {same_account:?}",
+                        trade.label(),
+                        trade.account
+                    ));
+                }
                 let price = crate::reconcile::untracked_closing_fill(trade, &self.exec_history).map(|(_, price)| price);
                 gone.push((index, trade.clone(), price));
             } else {
                 self.position_gone_warned.remove(&trade.key());
             }
+        }
+        for message in diagnostics {
+            self.log(&message);
         }
         for (index, trade, price) in gone {
             let label = trade.label();
@@ -3330,6 +3508,34 @@ impl App {
             }
             if let Some(slot) = self.trades_stored.get_mut(index) {
                 *slot = settled;
+            }
+        }
+    }
+
+    /// Fills in `underlying_price_open` for an open trade that was recorded before any quote or chain price for
+    /// its symbol had arrived (a fresh symbol whose chain loads after the fill, say): once one is available, it
+    /// is captured so the Dashboard's "Underlying" cell does not stay at "-" for the life of the trade.
+    fn backfill_underlying_price_open(&mut self) {
+        if !self.trades_stored.iter().any(|t| t.is_open() && t.underlying_price_open.is_none()) {
+            return;
+        }
+        let path = trades_path(self.link.trading_live);
+        for index in 0..self.trades_stored.len() {
+            let Some(trade) = self.trades_stored.get(index) else { continue };
+            if !trade.is_open() || trade.underlying_price_open.is_some() {
+                continue;
+            }
+            let Some(price) = self.underlying_price(&trade.symbol).and_then(dec) else { continue };
+            let mut updated = trade.clone();
+            updated.underlying_price_open = Some(price.normalize());
+            if !cfg!(test) {
+                if let Err(error) = path.as_ref().map_err(std::string::ToString::to_string).and_then(|p| update_trade(p, &updated).map_err(|e| e.to_string())) {
+                    self.log(&format!("Could not save the underlying price of {}: {error}", updated.label()));
+                    continue;
+                }
+            }
+            if let Some(slot) = self.trades_stored.get_mut(index) {
+                *slot = updated;
             }
         }
     }
@@ -4022,6 +4228,7 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         crate::widgets::clear_selection_after_copy(ctx);
         crate::widgets::copy_on_right_click(&mut raw_input.events);
+        crate::widgets::clear_header_rects();
         if !raw_input.events.is_empty() {
             ctx.request_repaint();
         }

@@ -6,7 +6,7 @@ name = "trade_pilot"
 # bump the last number by 1 with every real code change (0.5.0 -> 0.5.1 -> ...); after 9 it rolls over into the
 # middle number (0.5.9 -> 0.6.0, 0.9.9 -> 1.0.0). The built .exe is named
 # TradePilot-V{major}.{minor}.{patch}.exe by build.ps1.
-version = "0.9.4"
+version = "1.0.0"
 edition = "2021"
 publish = false
 license.workspace = true
@@ -32,6 +32,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 raw-window-handle = "0.6"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+keyring = "4.2"
 
 [target.'cfg(windows)'.dependencies]
 winui = { path = "../winui" }

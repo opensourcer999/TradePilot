@@ -1983,6 +1983,18 @@ pub fn option_trading_class(symbol: &str) -> Option<&'static str> {
     }
 }
 
+/// The exchange and currency of `symbol`'s options, for the handful of non-US-dollar indices this app knows by
+/// name (DAX, say); every other symbol is a US-listed stock or ETF option on SMART in USD. A position imported
+/// from TWS on one of these, without this, gets its orders and quote requests built as if it were a US stock,
+/// which TWS answers with nothing.
+#[must_use]
+pub fn index_exchange_currency(symbol: &str) -> Option<(&'static str, &'static str)> {
+    match symbol {
+        "DAX" => Some(("EUREX", "EUR")),
+        _ => None,
+    }
+}
+
 /// The trading class of the options of `symbol` (`SPXW` for SPX ...); the symbol itself where it has none of its own.
 pub fn trading_class(symbol: &str) -> String {
     option_trading_class(symbol).map_or_else(|| symbol.to_string(), str::to_string)

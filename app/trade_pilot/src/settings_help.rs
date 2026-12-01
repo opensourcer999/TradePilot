@@ -47,14 +47,14 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "IBKR TWS Host",
         de: "IBKR TWS Host",
-        text_en: "The computer TWS (or IB Gateway) runs on. 127.0.0.1 means this computer. Another computer in your network is entered by its IP address; TWS must then allow API connections from it (TWS: Global Configuration > API > Settings > Trusted IPs).",
-        text_de: "Der Rechner, auf dem die TWS (oder das IB Gateway) läuft. 127.0.0.1 steht für diesen Rechner. Läuft die TWS auf einem anderen Rechner im Netzwerk, trägst du dessen IP-Adresse ein. Die TWS muss API-Verbindungen von dort dann ausdrücklich zulassen (in der TWS unter Global Configuration > API > Settings > Trusted IPs).",
+        text_en: "The computer TWS (or IB Gateway) runs on. Only localhost and loopback IP addresses are accepted because the TWS API connection is unencrypted. For remote TWS, use a local SSH/VPN port forward and connect to localhost.",
+        text_de: "Der Rechner, auf dem die TWS (oder IB Gateway) läuft. Wegen der unverschlüsselten TWS-API-Verbindung werden nur localhost und Loopback-IP-Adressen akzeptiert. Für die TWS auf einem entfernten Rechner richte eine lokale SSH-/VPN-Portweiterleitung ein und verbinde dich mit localhost.",
     },
     HelpEntry {
         en: "IBKR TWS Port",
         de: "IBKR TWS Port",
-        text_en: "The socket port TWS listens on for the API. The defaults are 7497 for a paper account and 7496 for a live account in TWS, 4002 and 4001 in IB Gateway. It must be the port set in TWS under Global Configuration > API > Settings.",
-        text_de: "Über diesen Port nimmt die TWS API-Verbindungen an. Üblich sind 7497 für ein Paper-Konto und 7496 für ein Live-Konto, beim IB Gateway 4002 und 4001. Der Wert muss mit dem Port übereinstimmen, der in der TWS unter Global Configuration > API > Settings eingestellt ist.",
+        text_en: "The socket port TWS listens on for the API. The defaults are 7497 for a paper account and 7496 for a live account in TWS, 4002 and 4001 in IB Gateway. It must be the port set in TWS under Global Configuration > API > Settings. Host and port changes take effect on the next connection.",
+        text_de: "Über diesen Port nimmt die TWS API-Verbindungen an. Üblich sind 7497 für ein Paper-Konto und 7496 für ein Live-Konto, beim IB Gateway 4002 und 4001. Der Wert muss mit dem Port übereinstimmen, der in der TWS unter Global Configuration > API > Settings eingestellt ist. Änderungen an Host und Port gelten beim nächsten Verbindungsaufbau.",
     },
     HelpEntry {
         en: "IBKR Client ID",
@@ -180,8 +180,8 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Password",
         de: "Passwort",
-        text_en: "The password of the sending account. Many providers want an app password made for this instead of the account password (Gmail: Google account > Security > App passwords). It is stored in the settings file of this computer only.",
-        text_de: "Das Passwort des Absenderkontos. Viele Anbieter verlangen statt des normalen Kontopassworts ein eigens erzeugtes App-Passwort (bei Gmail: Google-Konto > Sicherheit > App-Passwörter). Es wird nur in der Einstellungsdatei auf diesem Rechner gespeichert.",
+        text_en: "The password of the sending account. Many providers want an app password made for this instead of the account password (Gmail: Google account > Security > App passwords). It is stored in the operating system's credential store, not in settings files or backups.",
+        text_de: "Das Passwort des Absenderkontos. Viele Anbieter verlangen statt des normalen Kontopassworts ein eigens erzeugtes App-Passwort (bei Gmail: Google-Konto > Sicherheit > App-Passwörter). Es wird im Credential Store des Betriebssystems gespeichert, nicht in Einstellungsdateien oder Backups.",
     },
     HelpEntry {
         en: "STARTTLS",
@@ -263,12 +263,6 @@ pub static HELP: &[HelpEntry] = &[
         text_de: "Ein Zeitplan kann die Positionsgröße als Prozentsatz des Kontowerts festlegen. Steht hier ein Betrag, rechnet TradePilot für diese Berechnung mit ihm statt mit dem von der TWS gemeldeten Kontowert. Das ist nützlich, wenn du nur mit einem Teil eines größeren Kontos handeln oder die Positionsgröße unabhängig von Schwankungen des Kontowerts halten möchtest. 0 oder leer: den von der TWS gemeldeten Wert verwenden.",
     },
     // Market Data
-    HelpEntry {
-        en: "Market Data Provider",
-        de: "Marktdaten-Anbieter",
-        text_en: "Where the prices come from. TradePilot takes them from TWS only; that needs the market data subscriptions for the symbols at Interactive Brokers (for SPX options: OPRA and the CBOE indices).",
-        text_de: "Die Quelle der Kurse. TradePilot bezieht sie ausschließlich von der TWS. Dafür brauchst du bei Interactive Brokers die passenden Marktdaten-Abonnements, für SPX-Optionen etwa OPRA und die CBOE-Indizes.",
-    },
     HelpEntry {
         en: "Estimate SPX Extended Hours",
         de: "SPX außerbörsliche Zeiten schätzen",
@@ -377,6 +371,78 @@ pub static HELP: &[HelpEntry] = &[
         de: "% Slippage für Benachrichtigung",
         text_en: "From how many percent beyond the stop price a fill is reported: 20 with a stop at 2.00 means a fill at 2.40 or worse. 0 or empty = off.",
         text_de: "Ab wie viel Prozent Abweichung vom Stop-Preis eine Ausführung gemeldet wird. 20 bei einem Stop von 2,00 heißt: bei einer Ausführung zu 2,40 oder schlechter. 0 oder leer schaltet die Meldung aus.",
+    },
+    HelpEntry {
+        en: "Trade Position Missing",
+        de: "Trade-Position fehlt in der TWS",
+        text_en: "A message when TWS no longer holds a position for an open trade, for a minute or longer: it was probably closed by hand in TWS while its stop and target still work. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn die TWS für einen offenen Trade eine Minute lang keine Position mehr meldet. Meist wurde er in der TWS von Hand geschlossen, während Stop und Ziel dort noch aktiv sind. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Trade Quotes Missing or Outdated",
+        de: "Kurse eines Trades fehlen oder sind veraltet",
+        text_en: "A message when an open trade has had no current quote for two minutes, so its exit conditions cannot be checked. A symbol without a market data subscription at IB never gets one. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn ein offener Trade seit zwei Minuten keinen aktuellen Kurs hat und seine Exit-Bedingungen deshalb nicht geprüft werden können. Ein Symbol ohne Marktdaten-Abo bei IB bekommt nie einen Kurs. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Price Beyond the Stop",
+        de: "Preis jenseits des Stops",
+        text_en: "A message when the cost to close an open trade has stayed beyond its stop for a minute without the stop filling. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn der Preis zum Schließen eines offenen Trades eine Minute lang jenseits seines Stops liegt, ohne dass der Stop ausgeführt wurde. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Daily Profit Target Reached",
+        de: "Tages-Gewinnziel erreicht",
+        text_en: "A message when the profit of the day reaches the daily profit target of the Trading Features. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn der Gewinn des Tages das Tages-Gewinnziel unter Handelsfunktionen erreicht. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "TWS Without Connection to IB",
+        de: "TWS ohne Verbindung zu IB",
+        text_en: "A message when TWS has been without its connection to the IB servers for two minutes; no order is sent until it is back. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn die TWS seit zwei Minuten keine Verbindung zu den IB-Servern hat. Bis sie wieder steht, sendet TradePilot keine Order. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "TWS Connection Lost",
+        de: "Verbindung zur TWS verloren",
+        text_en: "A message when TradePilot could not connect to TWS three times in a row while Maintain Connection is on. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn TradePilot sich bei eingeschaltetem „Verbindung aufrechterhalten“ dreimal hintereinander nicht mit der TWS verbinden konnte. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Short Options Expire Today",
+        de: "Short-Optionen verfallen heute",
+        text_en: "A message when short options on an ETF or a stock expire today: unlike a cash-settled index they can be assigned. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn Short-Optionen auf einen ETF oder eine Aktie heute verfallen. Anders als bei einem bar abgerechneten Index droht dabei eine Zuteilung. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Exit Filled After the Trade Was Closed",
+        de: "Exit-Order nach dem Schließen ausgeführt",
+        text_en: "A message when an exit order filled after its trade was already closed, which opens a new position in the account. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn eine Exit-Order ausgeführt wurde, nachdem ihr Trade schon geschlossen war. Dadurch entsteht im Konto eine neue Position. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Order Rejected for Margin",
+        de: "Order wegen Margin abgelehnt",
+        text_en: "A message when TWS rejects an order for lack of margin, a scheduled entry or any other order. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn die TWS eine Order wegen fehlender Margin ablehnt, sei es ein geplanter Einstieg oder eine andere Order. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Order Problem on an Open Trade",
+        de: "Order-Problem bei einem offenen Trade",
+        text_en: "A message when TWS refuses or drops an order of an open trade, a stop for instance: the trade may be without one. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn die TWS eine Order eines offenen Trades ablehnt oder verwirft, etwa einen Stop. Der Trade ist dann womöglich ohne Stop. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Timed Close Not Completed",
+        de: "Zeitgesteuertes Schließen nicht abgeschlossen",
+        text_en: "A message when the timed exit of a trade did not complete within five minutes. Off: only the log names it.",
+        text_de: "Eine Nachricht, wenn das zeitgesteuerte Schließen eines Trades nicht innerhalb von fünf Minuten abgeschlossen wurde. Ausgeschaltet steht es nur im Protokoll.",
+    },
+    HelpEntry {
+        en: "Scheduled Run Expired",
+        de: "Zeitplan-Lauf ohne Einstieg abgelaufen",
+        text_en: "A message when a scheduled run ended without an entry, for the schedules that ask for it. Off: no message for any schedule.",
+        text_de: "Eine Nachricht, wenn ein Zeitplan-Lauf ohne Einstieg abgelaufen ist, bei den Zeitplänen, die das vorsehen. Ausgeschaltet kommt für keinen Zeitplan eine Nachricht.",
     },
     HelpEntry {
         en: "Retry trade entry on margin rejection",

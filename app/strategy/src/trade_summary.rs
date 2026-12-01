@@ -267,6 +267,25 @@ pub fn profit_summary(trades: &[TradeRecord]) -> Option<ProfitSummary> {
     Some(summary)
 }
 
+/// The currency the options of `symbol` trade in: USD, except for the non-US-dollar indices
+/// `trade_entry::index_exchange_currency` knows (EUR for DAX). Sums in dollars must leave such trades out.
+#[must_use]
+pub fn currency_of(symbol: &str) -> &'static str {
+    crate::trade_entry::index_exchange_currency(symbol).map_or("USD", |(_, currency)| currency)
+}
+
+/// Formats an amount in `currency`: dollars as `display_currency` does ("$1,234.56"), any other currency with its code
+/// after the number ("316.60 EUR", "-12.30 EUR"), so it can never be read as dollars.
+#[must_use]
+pub fn display_amount(value: Decimal, currency: &str) -> String {
+    if currency == "USD" {
+        return display_currency(value);
+    }
+    let shown = display_currency(value);
+    let (sign, digits) = shown.strip_prefix('-').map_or(("", shown.as_str()), |rest| ("-", rest));
+    format!("{sign}{} {currency}", digits.trim_start_matches('$'))
+}
+
 /// The Dashboard's delta: the trades' total delta
 /// on `symbol` while one of them is open, else 0. `None` = no value (open trades whose
 /// deltas sum to exactly 0 - it then keeps showing the previous value).
@@ -306,6 +325,17 @@ pub fn display_percent(fraction: Decimal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_euro_amount_is_never_shown_as_dollars() {
+        assert_eq!(currency_of("DAX"), "EUR");
+        assert_eq!(currency_of("SPX"), "USD");
+        assert_eq!(currency_of("INTC"), "USD");
+        assert_eq!(display_amount(Decimal::new(31660, 2), "EUR"), "316.60 EUR");
+        assert_eq!(display_amount(Decimal::new(-1230, 2), "EUR"), "-12.30 EUR");
+        assert_eq!(display_amount(Decimal::new(123_456, 2), "EUR"), "1,234.56 EUR");
+        assert_eq!(display_amount(Decimal::new(31500, 2), "USD"), "$315.00");
+    }
 
     #[test]
     fn every_status_is_stored_by_its_name_and_read_back() {

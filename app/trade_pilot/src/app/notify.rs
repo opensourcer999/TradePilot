@@ -1,6 +1,7 @@
 //! Notifications of trade events by email and webhook.
 
 use super::{host_of, send_notification_email, send_notification_webhook, smtp_problem, thread, App, SmtpSettings, TradeMail, TwsEvent};
+use crate::storage::AlertKind;
 
 impl App {
     /// Sends a notification email in the background and says in the log what happens: that it is being sent, what
@@ -8,27 +9,40 @@ impl App {
     /// server's own reason if not. Without a recipient the log says so too: an email that is wanted but not sent
     /// is never silent.
     fn notify_by_email(&self, subject: &str, body: &str, html: bool) {
-        let (host, port, username, password, use_tls, to) = (
+        let (host, port, username, use_tls, to, live) = (
             self.settings.smtp_host.clone(),
             self.settings.smtp_port.clone(),
             self.settings.smtp_username.clone(),
-            self.settings.smtp_password.clone(),
             self.settings.mail_flags.smtp_use_tls,
             self.settings.notification_email.clone(),
+            self.link.trading_live,
         );
-        let (subject, body) = (subject.to_string(), body.to_string());
         let sender = self.tws_sender.clone();
         let say = move |text: String| {
             let _ = sender.send(TwsEvent::Log(text));
         };
+        let (subject, body) = (subject.to_string(), body.to_string());
+        let mut password = self.settings.smtp_password.clone();
         if let Some(problem) = smtp_problem(&SmtpSettings { host: &host, port: &port, username: &username, password: &password, use_tls }, &to) {
             say(format!("Notification email NOT sent (\"{subject}\"): {problem}"));
             return;
         }
         if cfg!(test) {
-            // A test run never sends: it would use the real settings of the person who runs it.
             say(format!("Notification email not sent (\"{subject}\"): test run"));
             return;
+        }
+        if !username.is_empty() {
+            password = match crate::secrets::smtp_password(live) {
+                Ok(Some(password)) => password,
+                Ok(None) => {
+                    say(format!("Notification email NOT sent (\"{subject}\"): no SMTP password in the operating system credential store"));
+                    return;
+                }
+                Err(error) => {
+                    say(format!("Notification email NOT sent (\"{subject}\"): {error}"));
+                    return;
+                }
+            };
         }
         say(format!("Sending notification email \"{subject}\" to {to} via {host}:{port} ({})", if use_tls { "STARTTLS" } else { "TLS" }));
         thread::spawn(move || {
@@ -51,6 +65,21 @@ impl App {
     /// names the app, as the subject of every other notification does.
     pub(super) fn notify_trade_mail(&self, mail: &TradeMail, via_email: bool, via_webhook: bool) {
         self.dispatch_notification(&format!("TradePilot: {}", mail.subject), &mail.subject, &mail.text, Some(&mail.html), via_email, via_webhook);
+    }
+
+    /// Whether the person wants messages for the warning reason `kind` (Settings > Notifications > Alerts).
+    pub(super) fn alert_on(&self, kind: AlertKind) -> bool {
+        !self.settings.alerts_off.iter().any(|key| key == kind.key())
+    }
+
+    /// Sends the warning `mail` by email and webhook - unless the person switched its reason `kind` off, in which case the log
+    /// says so once per warning (the warning itself is already in the log).
+    pub(super) fn notify_alert(&mut self, kind: AlertKind, mail: &TradeMail) {
+        if self.alert_on(kind) {
+            self.notify_trade_mail(mail, true, true);
+        } else {
+            self.log(&format!("No message sent for \"{}\": switched off in Settings > Notifications", mail.subject));
+        }
     }
 
     /// The email (`subject`, with `html` as its body, else `message`) and the webhook (`event`, `message`).

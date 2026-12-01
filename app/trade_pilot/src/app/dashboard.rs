@@ -6,6 +6,7 @@ use super::{
     trade_table, App, DashboardFigures, Decimal, GaugeSpec, Lang, Page, ProfitSummary, RichText, RunStatus, ScheduleForm, ScheduleRun, StoredTrade, TableCell,
     TableColumn, ACCENT_BLUE, GROUPS, PCR_TICKS, STATUS_ERROR, WIN_TICKS,
 };
+use crate::trade_summary::TradeRecord;
 use crate::widgets::{arranged_table, framed_card, plate_label, RowSelection};
 use eframe::egui;
 use rust_decimal::prelude::ToPrimitive;
@@ -13,10 +14,17 @@ use rust_decimal::prelude::ToPrimitive;
 /// How many seconds before its start a scheduled trade shows in the top bar.
 const STARTING_SOON_SECS: i64 = 300;
 
+/// Whether the Dashboard's two card widths have already been compared once this session (see `dashboard`'s "DIAG" log).
+static CARD_WIDTHS_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl App {
     /// The figures of the dashboard's first row, worked out from today's trades.
-    fn dashboard_figures(&self) -> DashboardFigures {
-        let summary = credit_summary(&self.trades_today);
+    pub(super) fn dashboard_figures(&self) -> DashboardFigures {
+        // The dollar figures are summed over dollar trades only; a trade in another currency (DAX in EUR) gets lines of its own.
+        let (dollar_trades, other_trades): (Vec<_>, Vec<_>) =
+            self.trades_today.iter().cloned().partition(|t| crate::trade_summary::currency_of(&t.symbol) == "USD");
+        let (foreign_profit, foreign_sold, foreign_count) = self.foreign_currency_lines(&other_trades);
+        let summary = credit_summary(&dollar_trades);
         let (premium_sold, premium_captured, pcr_text, win_text, pcr, win_rate) = match &summary {
             // An open trade without a quote yet: Captured and PCR are unknown ("-"), not guessed.
             Some(s) if s.captured_unknown => (
@@ -38,10 +46,10 @@ impl App {
             ),
             None => ("-".into(), "-".into(), "-".into(), "-".into(), 0.0, 0.0),
         };
-        let trade_count = summary.as_ref().map_or(0, |s| s.trade_count);
+        let trade_count = summary.as_ref().map_or(0, |s| s.trade_count) + foreign_count;
         let captured_negative = summary.as_ref().is_some_and(|s| s.premium_captured < Decimal::ZERO);
         // Open and closed P/L and the symbol's total delta over today's trades.
-        let profit = profit_summary(&self.trades_today);
+        let profit = profit_summary(&dollar_trades);
         let live_total = profit.as_ref().and_then(ProfitSummary::total);
         let delta_symbol = if self.settings.ticker_delta_symbol.is_empty() { "SPX".to_string() } else { self.settings.ticker_delta_symbol.clone() };
         let delta = delta_total(&self.trades_today, &delta_symbol).unwrap_or(0.0);
@@ -59,7 +67,39 @@ impl App {
             delta,
             delta_symbol,
             sweep: self.gauge_sweep(),
+            foreign_profit,
+            foreign_sold,
         }
+    }
+
+    /// For today's trades in a currency other than dollars, per currency: a line for the P/L card ("EUR (DAX): Offen - ·
+    /// Geschlossen 0.00 EUR"), a line for the credit card ("+ 316.60 EUR (DAX)" sold) and how many credit trades they are.
+    fn foreign_currency_lines(&self, trades: &[TradeRecord]) -> (Vec<String>, Vec<String>, usize) {
+        let mut currencies: Vec<&str> = trades.iter().map(|t| crate::trade_summary::currency_of(&t.symbol)).collect();
+        currencies.sort_unstable();
+        currencies.dedup();
+        let (mut profit_lines, mut sold_lines, mut count) = (Vec::new(), Vec::new(), 0);
+        for currency in currencies {
+            let of: Vec<TradeRecord> = trades.iter().filter(|t| crate::trade_summary::currency_of(&t.symbol) == currency).cloned().collect();
+            let mut symbols: Vec<&str> = of.iter().map(|t| t.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            symbols.dedup();
+            let names = symbols.join(", ");
+            let amount = |value: Option<Decimal>| value.map_or_else(|| "-".to_string(), |v| crate::trade_summary::display_amount(v, currency));
+            let profit = profit_summary(&of);
+            profit_lines.push(format!(
+                "{currency} ({names}): {} {} · {} {}",
+                self.tr("Open", "Offen"),
+                amount(profit.as_ref().and_then(|p| p.open)),
+                self.tr("Closed", "Geschlossen"),
+                amount(profit.as_ref().map(|p| p.closed)),
+            ));
+            if let Some(credit) = credit_summary(&of).filter(|c| c.trade_count > 0) {
+                count += credit.trade_count;
+                sold_lines.push(format!("+ {} ({names})", amount(Some(credit.premium_sold))));
+            }
+        }
+        (profit_lines, sold_lines, count)
     }
 
     /// Row 1 of the dashboard: four cards of the same size - today's result, the credit figures, two gauges.
@@ -78,6 +118,8 @@ impl App {
             delta,
             delta_symbol,
             sweep,
+            foreign_profit,
+            foreign_sold,
         } = figures;
         let gap = 12.0;
         let card_w = ((ui.available_width() - 3.0 * gap - 4.0) / 4.0).floor().clamp(120.0, 260.0);
@@ -98,6 +140,10 @@ impl App {
                 });
                 ui.add_space(8.0);
                 plate_label(ui, RichText::new(format!("Delta  {delta:.2} {delta_symbol}")).size(12.0).color(muted_text()));
+                for line in &foreign_profit {
+                    plate_label(ui, RichText::new(line).size(12.0).color(muted_text()))
+                        .on_hover_text(self.tr("Not in the dollar figures above.", "Nicht in den Dollar-Werten oben enthalten."));
+                }
             });
             kpi_card(ui, card_w, card_h, |ui| {
                 let count = match self.settings.lang {
@@ -109,6 +155,10 @@ impl App {
                 ui.add_space(8.0);
                 let captured_color = if captured_negative { STATUS_ERROR } else { text_primary() };
                 stat_tile(ui, self.tr("Premium Sold", "Prämie verkauft"), &premium_sold, text_primary());
+                for line in &foreign_sold {
+                    plate_label(ui, RichText::new(line).size(12.0).color(muted_text()))
+                        .on_hover_text(self.tr("Not in the dollar figures above.", "Nicht in den Dollar-Werten oben enthalten."));
+                }
                 ui.add_space(12.0);
                 stat_tile(ui, self.tr("Premium Captured", "Prämie vereinnahmt"), &premium_captured, captured_color);
             });
@@ -122,7 +172,7 @@ impl App {
 
     /// Row 2 of the dashboard: today's trades, plus any older trade still open (or just closed this session) - title, count,
     /// All / Open / Closed, then the list.
-    fn dashboard_trades_card(&mut self, ui: &mut egui::Ui) {
+    fn dashboard_trades_card(&mut self, ui: &mut egui::Ui) -> f32 {
         framed_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.tr("Your Trades", "Deine Trades")).size(16.0).strong().color(text_primary()));
@@ -180,6 +230,7 @@ impl App {
                     "DTE",
                     self.tr("Qty", "Menge"),
                     self.tr("Open", "Einstieg"),
+                    self.tr("Entry Price", "Startkurs"),
                     self.tr("Underlying", "Basiswert"),
                     self.tr("Stop", "Stop"),
                     self.tr("Target", "Ziel"),
@@ -196,7 +247,7 @@ impl App {
             if !self.today_trades.is_empty() {
                 self.executions_section(ui, views.is_empty());
             }
-        });
+        })
     }
 
     /// The raw executions of today as a collapsible table; open when the list of trades is empty.
@@ -248,10 +299,13 @@ impl App {
         self.news_bulletin(ui);
         self.dashboard_kpi_row(ui, figures);
         ui.add_space(16.0);
-        self.dashboard_trades_card(ui);
+        let trades_width = self.dashboard_trades_card(ui);
         ui.add_space(12.0);
 
-        self.scheduled_tasks_card(ui);
+        let tasks_width = self.scheduled_tasks_card(ui);
+        if (trades_width - tasks_width).abs() > 0.5 && !CARD_WIDTHS_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            self.log(&format!("DIAG: \"Deine Trades\" card is {trades_width:.1}pt, \"Geplante Aufgaben\" card is {tasks_width:.1}pt"));
+        }
         self.cancel_run_dialog(ui.ctx());
     }
 
@@ -355,11 +409,11 @@ impl App {
 
     /// The card "Scheduled Tasks" of the dashboard: today's runs (time, type, status, template). A click
     /// selects a run, the bar below acts on it and its schedule; a double-click opens the schedule.
-    fn scheduled_tasks_card(&mut self, ui: &mut egui::Ui) {
+    fn scheduled_tasks_card(&mut self, ui: &mut egui::Ui) -> f32 {
         let runs = self.dashboard_runs();
         let now = self.clock.utc();
         let mut group = self.schedule.group;
-        framed_card(ui, |ui| {
+        let width = framed_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(self.tr("Scheduled Tasks", "Geplante Aufgaben")).size(16.0).strong().color(text_primary()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -450,6 +504,7 @@ impl App {
             self.schedule_delete_question(ui);
         });
         self.set_active_group(group);
+        width
     }
 
     /// Edit, Copy, Enable or Disable and Delete for the schedule `id`; all greyed out without one.
@@ -543,7 +598,7 @@ impl App {
     /// for it, TWS is connected and the market is open (a run that ended while the market was closed or the
     /// app was not connected is not news).
     pub(super) fn notify_expired_run(&self, run_id: u32) {
-        if let Some(message) = self.expired_run_report(run_id) {
+        if let Some(message) = self.expired_run_report(run_id).filter(|_| self.alert_on(crate::storage::AlertKind::ScheduleExpired)) {
             self.notify_trade_event("schedule_expired", &message, true, true);
         }
     }

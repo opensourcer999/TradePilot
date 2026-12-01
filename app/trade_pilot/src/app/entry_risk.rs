@@ -13,28 +13,63 @@ use std::time::Duration;
 /// The window of the limit of new orders per minute.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
-/// A whole number of a risk setting; empty, 0 or unreadable = no limit.
-fn count_setting(text: &str) -> u32 {
-    text.trim().parse::<u32>().unwrap_or(0)
+/// A whole number of a risk setting; empty or 0 turns that limit off.
+fn count_setting(text: &str, name: &str) -> Result<u32, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(0);
+    }
+    text.parse::<u32>().map_err(|_| format!("{name} must be a whole number from 0 up"))
 }
 
 impl App {
     /// The limits of the settings.
-    fn entry_limits(&self) -> EntryLimits {
-        EntryLimits {
-            max_open_per_symbol: count_setting(&self.settings.risk_max_contracts_per_symbol),
-            max_daily_loss: crate::pricing::parse_decimal(&self.settings.risk_max_daily_loss).filter(|loss| *loss > Decimal::ZERO).unwrap_or(Decimal::ZERO),
-            max_orders_per_minute: count_setting(&self.settings.risk_max_orders_per_minute),
+    fn entry_limits(&self) -> Result<EntryLimits, String> {
+        let daily_loss = self.settings.risk_max_daily_loss.trim();
+        let max_daily_loss = if daily_loss.is_empty() {
+            Decimal::ZERO
+        } else {
+            crate::pricing::parse_decimal(daily_loss)
+                .filter(|loss| *loss >= Decimal::ZERO)
+                .ok_or_else(|| "daily loss limit must be a non-negative number".to_string())?
+        };
+        Ok(EntryLimits {
+            max_open_per_symbol: count_setting(&self.settings.risk_max_contracts_per_symbol, "maximum open contracts")?,
+            max_daily_loss,
+            max_orders_per_minute: count_setting(&self.settings.risk_max_orders_per_minute, "maximum orders per minute")?,
+        })
+    }
+
+    pub(super) fn validate_entry_risk_settings(&self) -> Result<(), String> {
+        self.entry_limits()?;
+        if !(1..=10).contains(&self.settings.risk_max_contracts_live) {
+            return Err("live order limit must be from 1 to 10 contracts".to_string());
         }
+        Ok(())
     }
 
     /// Checks a new position of `contracts` contracts (or combos) in `symbol` against the risk limits. The reason as text when it is
     /// refused; the refusal is logged. A daily loss at its limit stops new positions for the rest of the day.
     pub(super) fn check_entry_risk(&mut self, symbol: &str, contracts: u32) -> Result<(), String> {
+        if let Some(problem) = &self.settings_problem {
+            return Err(format!("settings need attention before opening a position: {problem}"));
+        }
+        if let Err(error) = self.validate_entry_risk_settings() {
+            let reason = format!("invalid risk settings ({error}); no new position is sent");
+            self.log(&format!("WARNING: risk check: {symbol} x{contracts} refused - {reason}"));
+            return Err(reason);
+        }
         let now = self.clock.instant();
         self.watch.entries_sent.retain(|sent| now.saturating_duration_since(*sent) < RATE_WINDOW);
         let today = self.clock.new_york_today();
-        let limits = self.entry_limits();
+        let limits = match self.entry_limits() {
+            Ok(limits) => limits,
+            Err(error) => {
+                let reason = format!("invalid risk settings ({error}); no new position is sent");
+                self.log(&format!("WARNING: risk check: {symbol} x{contracts} refused - {reason}"));
+                return Err(reason);
+            }
+        };
         if self.watch.loss_stop_day.as_deref() == Some(today.as_str()) && limits.max_daily_loss > Decimal::ZERO {
             let reason = format!("today's loss reached the limit of {} earlier today: no new position today", limits.max_daily_loss);
             self.log(&format!("WARNING: risk check: {symbol} x{contracts} refused - {reason}"));
@@ -90,13 +125,24 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::count_setting;
+    use super::{count_setting, App};
+    use crate::i18n::Page;
 
     #[test]
-    fn a_risk_setting_is_a_whole_number_and_anything_else_is_no_limit() {
-        assert_eq!(count_setting(" 20 "), 20);
-        assert_eq!(count_setting(""), 0);
-        assert_eq!(count_setting("-3"), 0);
-        assert_eq!(count_setting("abc"), 0);
+    fn a_risk_setting_accepts_only_a_non_negative_whole_number() {
+        assert_eq!(count_setting(" 20 ", "limit"), Ok(20));
+        assert_eq!(count_setting("", "limit"), Ok(0));
+        assert_eq!(count_setting("0", "limit"), Ok(0));
+        assert!(count_setting("-3", "limit").is_err());
+        assert!(count_setting("abc", "limit").is_err());
+    }
+
+    #[test]
+    fn an_invalid_risk_setting_refuses_an_entry_instead_of_disabling_the_limit() {
+        let mut app = App::new(Some("test".to_string()), Some(Page::Settings));
+        app.settings.risk_max_contracts_per_symbol = "abc".to_string();
+        let result = app.check_entry_risk("SPX", 1);
+        assert!(result.unwrap_err().contains("no new position is sent"));
+        assert_eq!(app.watch.entries_sent.len(), 0);
     }
 }

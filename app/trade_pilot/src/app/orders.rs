@@ -1872,17 +1872,26 @@ impl App {
             self.log(&format!("Instant order {order_id} closes an open short option - not recorded as a new trade"));
             return;
         }
+        // The option chain may not have loaded this strike yet (a fresh symbol, say) - TWS's own execution report for
+        // this exact fill already carries the real contract id, so it is tried first; the chain is only a fallback.
         let con_id = self
-            .chains
-            .contracts
+            .exec_history
             .iter()
-            .find(|c| {
-                c.symbol == contract.symbol
-                    && c.expiry == contract.last_trade_date_or_contract_month
-                    && c.right == contract.right
-                    && (c.strike - contract.strike).abs() < 1e-9
+            .find(|e| e.order_id == order_id && e.sec_type == "OPT")
+            .map(|e| e.con_id)
+            .or_else(|| {
+                self.chains
+                    .contracts
+                    .iter()
+                    .find(|c| {
+                        c.symbol == contract.symbol
+                            && c.expiry == contract.last_trade_date_or_contract_month
+                            && c.right == contract.right
+                            && (c.strike - contract.strike).abs() < 1e-9
+                    })
+                    .map(|c| c.con_id)
             })
-            .map_or(0, |c| c.con_id);
+            .unwrap_or(0);
         let underlying_price_open = self.underlying_price(&contract.symbol).and_then(dec);
         let Some(trade) = instant_option_trade(&contract, &order, order_id, avg, con_id, self.clock.local(), underlying_price_open) else {
             return;

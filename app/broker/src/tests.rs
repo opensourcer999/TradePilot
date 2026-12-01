@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 
 #[test]
 fn validates_configurable_tws_endpoint() {
-    assert_eq!(parse_tws_endpoint(" 192.168.1.20 ", " 7497 ").unwrap(), ("192.168.1.20".into(), 7497));
+    assert_eq!(parse_tws_endpoint(" 127.0.0.1 ", " 7497 ").unwrap(), ("127.0.0.1".into(), 7497));
+    assert_eq!(parse_tws_endpoint("localhost", "7497").unwrap(), ("localhost".into(), 7497));
+    assert_eq!(parse_tws_endpoint("::1", "7497").unwrap(), ("::1".into(), 7497));
+    assert!(parse_tws_endpoint("192.168.1.20", "7497").is_err());
     assert!(parse_tws_endpoint("", "7497").is_err());
     assert!(parse_tws_endpoint("localhost", "0").is_err());
     assert!(parse_tws_endpoint("localhost", "not-a-port").is_err());

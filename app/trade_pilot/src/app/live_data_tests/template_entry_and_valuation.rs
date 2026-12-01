@@ -172,7 +172,7 @@ fn open_trades_are_valued_at_the_live_quotes_and_settle_at_the_close() {
     let rows = app.trade_row_views();
     assert_eq!(rows.len(), 1);
     let row = rows.first().unwrap();
-    assert_eq!((row.kind.as_str(), row.strikes.as_str(), row.qty.as_str(), row.open.as_str()), ("PutSpread", "6650/6640 P", "2", "1.00"));
+    assert_eq!((row.kind.as_str(), row.strikes.as_str(), row.qty.as_str(), row.open.as_str()), ("SPX PutSpread", "6650/6640 P", "2", "1.00"));
     assert_eq!((row.bid.as_str(), row.ask.as_str(), row.profit.as_str()), ("0.20", "0.40", "$120.00"));
     assert_eq!(row.profit_color, STATUS_OK);
     app.ui_state.trade_filter = "Closed".into();
@@ -222,7 +222,7 @@ fn open_trades_are_valued_at_the_live_quotes_and_settle_at_the_close() {
     let row = rows.first().unwrap();
     assert_eq!(
         (row.kind.as_str(), row.status.as_str(), row.profit.as_str(), row.bid.as_str(), row.profit_color),
-        ("PutSpread", "Expired", "-$800.00", "-", STATUS_ERROR)
+        ("SPX PutSpread", "Expired", "-$800.00", "-", STATUS_ERROR)
     );
     app.ui_state.trade_filter = "Open".into();
     assert_eq!(app.trade_row_views(), [] as [crate::widgets::TradeRowView; 0]);
