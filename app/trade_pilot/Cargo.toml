@@ -5,7 +5,7 @@ name = "trade_pilot"
 # FileVersion/ProductVersion resource embedded by build.rs. In the V1.1.X series,
 # increase X by 1 for each code change, up to 99. The built .exe is named
 # TradePilot-V{major}.{minor}.{patch}.exe by build.ps1.
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 publish = false
 license.workspace = true
@@ -18,6 +18,7 @@ core_types = { path = "../core", package = "core" }
 risk = { path = "../risk" }
 strategy = { path = "../strategy" }
 broker = { path = "../broker" }
+winui = { path = "../winui" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 chrono-tz = { version = "0.10", default-features = false }
 eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
@@ -32,9 +33,6 @@ raw-window-handle = "0.6"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 keyring = "4.2"
-
-[target.'cfg(windows)'.dependencies]
-winui = { path = "../winui" }
 
 [lints]
 workspace = true
