@@ -36,6 +36,8 @@ pub enum TwsCommand {
     /// The working orders of every API client (`reqAllOpenOrders`): answered by an `openOrder` for each, then `openOrderEnd`. The
     /// orders of other clients come in as `TwsEvent::OtherClientOrder`.
     RequestAllOpenOrders,
+    /// The next order id TWS accepts (`reqIds`), answered by `TwsEvent::NextOrderId`.
+    RequestNextOrderId,
     /// The current time of TWS (`reqCurrentTime`), answered by `TwsEvent::CurrentTime`: an answer proves that the API connection
     /// carries messages both ways.
     RequestCurrentTime,
@@ -289,7 +291,7 @@ pub enum TwsEvent {
         /// Its currency.
         currency: String,
     },
-    /// The next order id TWS accepts (`nextValidId`).
+    /// The next order id TWS accepts (`nextValidId`): at the start of a session and as the answer to `TwsCommand::RequestNextOrderId`.
     NextOrderId(i32),
     /// A price tick of a quote subscription.
     TickPrice {

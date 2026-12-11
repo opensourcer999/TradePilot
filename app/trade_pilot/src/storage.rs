@@ -109,64 +109,6 @@ pub fn copy_data(from: &Path, to: &Path) -> io::Result<usize> {
     Ok(copied)
 }
 
-/// Opens the system's folder dialog (Windows only) on a thread of its own and returns the channel
-/// that delivers the chosen folder, or `None` when the dialog was cancelled or is not available.
-/// `start` is the folder the dialog opens in.
-pub fn pick_folder(start: &str) -> std::sync::mpsc::Receiver<Option<String>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let start = start.to_string();
-    std::thread::spawn(move || {
-        let _ = sender.send(run_folder_dialog(&start));
-    });
-    receiver
-}
-
-#[cfg(target_os = "windows")]
-fn run_folder_dialog(start: &str) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // The start folder travels in an environment variable, never inside the script text.
-    let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-        Add-Type -AssemblyName System.Windows.Forms; \
-        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-        if ($env:TRADEPILOT_START -and (Test-Path -LiteralPath $env:TRADEPILOT_START)) { $d.SelectedPath = $env:TRADEPILOT_START }; \
-        if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }";
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", script])
-        .env("TRADEPILOT_START", start)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
-}
-
-#[cfg(target_os = "macos")]
-fn run_folder_dialog(start: &str) -> Option<String> {
-    // The start folder travels as a script argument, never inside the script text.
-    let script = "on run argv\n\
-        set startFolder to item 1 of argv\n\
-        try\n\
-        set chosen to choose folder default location (POSIX file startFolder)\n\
-        on error\n\
-        try\n\
-        set chosen to choose folder\n\
-        on error\n\
-        return \"\"\n\
-        end try\n\
-        end try\n\
-        return POSIX path of chosen\n\
-        end run";
-    let output = std::process::Command::new("osascript").args(["-e", script, start]).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (output.status.success() && !text.is_empty()).then_some(text)
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn run_folder_dialog(_start: &str) -> Option<String> {
-    None
-}
-
 /// The name of the file that switches the portable mode on when it lies next to the program.
 pub const PORTABLE_MARKER: &str = "portable.txt";
 
@@ -243,8 +185,30 @@ pub fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<(), Strin
     fs::write(&temporary, json).and_then(|()| fs::rename(&temporary, path)).map_err(|error| format!("{} could not be saved: {error}", path.display()))
 }
 
-pub fn log_path() -> io::Result<PathBuf> {
-    Ok(app_data_dir()?.join("logs").join("app.log"))
+pub fn log_directory(configured: &str) -> io::Result<PathBuf> {
+    let configured = configured.trim();
+    if configured.is_empty() {
+        return Ok(app_data_dir()?.join("logs"));
+    }
+    let dir = PathBuf::from(configured);
+    if !dir.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Log directory must be an absolute path"));
+    }
+    Ok(dir)
+}
+
+const DAILY_LOG_DATE_FORMAT: &str = "%d-%m-%Y";
+
+pub fn daily_log_path(dir: &Path, day: chrono::NaiveDate) -> PathBuf {
+    dir.join(format!("TradePilot-{}.log", day.format(DAILY_LOG_DATE_FORMAT)))
+}
+
+fn daily_log_date(name: &str) -> Option<chrono::NaiveDate> {
+    let stem = name.strip_suffix(".log")?;
+    let (date, format) =
+        if let Some(date) = stem.strip_prefix("TradePilot-") { (date, DAILY_LOG_DATE_FORMAT) } else { (stem.strip_prefix("app-")?, "%Y-%m-%d") };
+    let day = chrono::NaiveDate::parse_from_str(date, format).ok()?;
+    (day.format(format).to_string() == date).then_some(day)
 }
 
 /// Separate data per mode: settings
@@ -331,55 +295,33 @@ pub fn write_settings(path: &Path, settings: &PersistedSettings) -> io::Result<(
     fs::rename(&temporary, path)
 }
 
-pub fn append_log(path: &Path, line: &str) -> io::Result<()> {
+pub fn open_log(path: &Path) -> io::Result<fs::File> {
     let parent = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log file path"))?;
     fs::create_dir_all(parent)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{line}")
+    OpenOptions::new().create(true).append(true).open(path)
 }
 
-/// Whether a line of the log file stays when the lines before `keep_from` are removed: a line that does not start with its date
-/// (`dd-mm-yyyy`) is kept, it cannot be told apart from a newer one.
-fn keeps_log_line(line: &str, keep_from: chrono::NaiveDate) -> bool {
-    line.get(..10).and_then(|date| chrono::NaiveDate::parse_from_str(date, "%d-%m-%Y").ok()).is_none_or(|date| date >= keep_from)
+pub fn append_log(path: &Path, line: &str) -> io::Result<()> {
+    writeln!(open_log(path)?, "{line}")
 }
 
-/// Removes the lines written before `keep_from` from the log file at `path`, and every other file in its folder last changed before
-/// that day. Returns how many lines and files were removed. The log file is rewritten through a temporary file, so a failure leaves
-/// it whole.
-pub fn prune_logs(path: &Path, keep_from: chrono::NaiveDate) -> io::Result<(usize, usize)> {
-    let mut lines_removed = 0;
-    if path.is_file() {
-        let text = fs::read_to_string(path)?;
-        let kept: Vec<&str> = text.lines().filter(|line| keeps_log_line(line, keep_from)).collect();
-        lines_removed = text.lines().count().saturating_sub(kept.len());
-        if lines_removed > 0 {
-            let temporary = path.with_extension("log.tmp");
-            let mut joined = kept.join("\n");
-            if !joined.is_empty() {
-                joined.push('\n');
-            }
-            fs::write(&temporary, joined)?;
-            fs::rename(&temporary, path)?;
-        }
-    }
-    let mut files_removed = 0;
-    let Some(dir) = path.parent().filter(|dir| dir.is_dir()) else {
-        return Ok((lines_removed, files_removed));
+/// Removes expired daily logs using the date in their filename.
+pub fn prune_logs(dir: &Path, keep_from: chrono::NaiveDate) -> io::Result<usize> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
     };
-    for entry in fs::read_dir(dir)? {
+    let mut files_removed = 0;
+    for entry in entries {
         let entry = entry?;
-        let metadata = entry.metadata()?;
-        if !metadata.is_file() || entry.path() == path {
-            continue;
-        }
-        let changed: chrono::DateTime<chrono::Local> = metadata.modified()?.into();
-        if changed.date_naive() < keep_from {
+        let name = entry.file_name();
+        if daily_log_date(&name.to_string_lossy()).is_some_and(|date| date < keep_from) && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
             files_removed += 1;
         }
     }
-    Ok((lines_removed, files_removed))
+    Ok(files_removed)
 }
 
 fn backups_dir() -> io::Result<PathBuf> {
@@ -558,7 +500,7 @@ pub struct TimeFlags {
 /// The switches of the logs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewFlags {
-    /// The Debug logging level is on (else Info): the log also shows what TWS answered and how each answer was read.
+    /// Whether the on-screen log shows detailed debug messages.
     pub settings_logging_debug: bool,
     /// The `settings_clean_logs` switch.
     pub settings_clean_logs: bool,
@@ -704,6 +646,8 @@ pub struct PersistedSettings {
     /// Settings > Accounts, so the person can tick the ones to ignore without having to type them.
     #[serde(default)]
     pub known_accounts: Vec<String>,
+    #[serde(default)]
+    pub log_directory: String,
     pub settings_cleanup_interval: String,
     pub settings_grid_font: String,
     pub notification_email: String,
@@ -967,20 +911,28 @@ mod tests {
     }
 
     #[test]
-    fn pruning_the_logs_removes_the_lines_before_the_day_and_keeps_lines_without_a_date() {
+    fn pruning_only_removes_expired_daily_logs() {
         let folder = crate::test_support::TempDir::new("prune-log");
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("app.log");
-        fs::write(&path, "01-03-2026 10:00:00  old\n  continued\n15-03-2026 09:00:00  kept\n20-03-2026 08:00:00  newer\n").unwrap();
+        let legacy = "01-03-2026 10:00:00  legacy details\n";
+        fs::write(&path, legacy).unwrap();
         let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
-        assert_eq!(prune_logs(&path, day).unwrap(), (1, 0));
-        assert_eq!(fs::read_to_string(&path).unwrap(), "  continued\n15-03-2026 09:00:00  kept\n20-03-2026 08:00:00  newer\n");
-        assert_eq!(prune_logs(&path, day).unwrap(), (0, 0), "nothing is left to remove");
-        let tomorrow = chrono::Local::now().date_naive().succ_opt().unwrap();
-        fs::write(folder.join("app-old.log"), "x").unwrap();
-        assert_eq!(prune_logs(&path, tomorrow).unwrap().1, 1, "another file changed before the day goes");
-        assert!(!folder.join("app-old.log").exists());
-        assert!(path.exists(), "the log file itself stays, even when empty");
+        let tomorrow = day.succ_opt().unwrap();
+        let daily = daily_log_path(&folder, day);
+        let next_daily = daily_log_path(&folder, tomorrow);
+        let older_daily = folder.join("app-2026-03-14.log");
+        let unrelated = folder.join("app-old.log");
+        append_log(&older_daily, "older naming format").unwrap();
+        append_log(&daily, "old day").unwrap();
+        append_log(&next_daily, "new day").unwrap();
+        fs::write(&unrelated, "unrelated").unwrap();
+        assert_eq!(prune_logs(&folder, tomorrow).unwrap(), 2);
+        assert!(!older_daily.exists());
+        assert!(!daily.exists());
+        assert!(next_daily.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        assert!(unrelated.exists());
     }
 
     #[test]
@@ -1088,6 +1040,7 @@ mod tests {
             settings_ignore_accounts: "DU000000".to_string(),
             known_accounts: vec!["DU000000".to_string(), "DU111111".to_string()],
             view_flags: ViewFlags { settings_logging_debug: true, settings_clean_logs: false },
+            log_directory: "test logs".to_string(),
             settings_cleanup_interval: "30".to_string(),
             settings_grid_font: "16".to_string(),
             misc_flags: MiscFlags { settings_mobile_grid: true, estimate_spx_extended_hours: false, daily_backup_enabled: false },

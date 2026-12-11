@@ -1026,6 +1026,24 @@ impl TemplateForm {
         }
     }
 
+    /// Whether a REL stop can take effect with these settings: REL replaces the market stop (`Market stop`, or the backstop of
+    /// `Limit stop with OCO`) of an exit that closes a single option. That is a single-option trade type, a credit spread or a
+    /// trade split into such sides (`IronCondor`, `IronCondor-Full`, `IronFly`, `ShortStrangle`) whose Stop Type is `Short`, and a
+    /// custom trade with one leg. Everything else is closed as a combo, which keeps its plain market stop.
+    #[must_use]
+    pub fn rel_applies(&self) -> bool {
+        if !matches!(self.stop_order_type.as_str(), "Market stop" | "Limit stop with OCO") {
+            return false;
+        }
+        let short_stop = self.stop_type == "Short";
+        match self.trade_type.as_str() {
+            "ShortPut" | "ShortCall" | "LongPut" | "LongCall" => true,
+            "PutSpread" | "CallSpread" | "IronCondor" | "IronCondor-Full" | "IronFly" | "ShortStrangle" => short_stop,
+            "Custom" => self.custom_legs.iter().filter(|leg| !matches!(leg.action.as_str(), "" | "None")).count() == 1,
+            _ => false,
+        }
+    }
+
     #[must_use]
     pub fn layout(&self) -> TemplateLayout {
         let t = self.trade_type.as_str();
@@ -1058,7 +1076,10 @@ impl TemplateForm {
             }
             _ => {}
         }
-        // REL.
+        // REL: only offered where it can take effect.
+        if !self.rel_applies() {
+            l.set(Part::RelPanel, false);
+        }
         l.set(Part::RelFields, l.shows(Part::RelPanel) && self.rel_flags.rel);
         l.set(Part::RelItmFields, l.shows(Part::RelFields) && self.rel_flags.rel_itm_protection);
         l.set(Part::Guardrail, l.shows(Part::RelFields) && matches!(t, "IronCondor" | "PutSpread" | "CallSpread" | "ShortPut" | "ShortCall"));
@@ -1387,7 +1408,9 @@ impl TemplateForm {
         };
         t.stop_rel_limit = parse_dec(&self.rel_limit);
         t.stop_rel_offset = parse_dec(&self.rel_offset);
-        t.stop_rel_itm = match parse_dec(&self.rel_itm) {
+        // The REL fields are only checked where REL can take effect: elsewhere they are hidden and could not be corrected.
+        let rel = self.rel_flags.rel && self.rel_applies();
+        t.stop_rel_itm = match parse_dec(&self.rel_itm).filter(|_| rel) {
             Some(_) if t.stop_rel_offset.is_none() || t.stop_rel_limit.is_none() => {
                 errors.add(Field::RelOffset, "Invalid ITM Protection Settings", "REL Limit and Offset must be provided to use ITM Protection");
                 None
@@ -1395,11 +1418,11 @@ impl TemplateForm {
             Some(_) => errors.take(required(parse_int(&self.rel_itm), Field::RelItm)),
             None => None,
         };
-        t.stop_rel_itm_minutes = match parse_dec(&self.rel_itm_minutes) {
+        t.stop_rel_itm_minutes = match parse_dec(&self.rel_itm_minutes).filter(|_| rel) {
             Some(_) => errors.take(required(parse_int(&self.rel_itm_minutes), Field::RelItm)),
             None => None,
         };
-        if self.rel_flags.rel && self.guardrail {
+        if rel && self.guardrail {
             for (text, field) in [(&self.guardrail_offset_open, Field::GuardrailOffsetOpen), (&self.guardrail_offset_exp, Field::GuardrailOffsetExp)] {
                 match parse_dec(text) {
                     Some(_) => {
@@ -1464,7 +1487,8 @@ impl TemplateForm {
         let (pt_hour, pt_minute) = self.profit_target_cancel.to_24h();
         t.profit_target_expiration_hour = pt_hour;
         t.profit_target_expiration_minute = pt_minute;
-        t.stop_flags.stop_rel = self.rel_flags.rel;
+        // A REL switch left on where REL cannot take effect is not saved: the template would claim a stop it does not place.
+        t.stop_flags.stop_rel = self.rel_flags.rel && self.rel_applies();
         t.long_flags.long_reuse_only = self.entry.long_reuse_only;
     }
 
@@ -1923,6 +1947,32 @@ mod tests {
         form.stop_order_type = "Limit stop with OCO".into();
         let l = form.layout();
         assert!(l.shows(Part::StopLimitOffset) && l.shows(Part::StopLimitMarketOffset) && !l.shows(Part::StrikeConflict));
+    }
+
+    #[test]
+    fn rel_is_offered_only_where_it_replaces_the_market_stop_of_a_single_option() {
+        let rel_shown = |trade_type: &str, stop_order_type: &str, stop_type: &str| {
+            let mut form = TemplateForm::new_template();
+            form.trade_type = trade_type.into();
+            form.stop_order_type = stop_order_type.into();
+            form.stop_type = stop_type.into();
+            form.layout().shows(Part::RelPanel)
+        };
+        assert!(rel_shown("ShortPut", "Market stop", "Vertical"));
+        assert!(rel_shown("PutSpread", "Market stop", "Short"));
+        assert!(rel_shown("IronCondor", "Limit stop with OCO", "Short"));
+        assert!(!rel_shown("PutSpread", "Market stop", "Vertical"), "a combo keeps its plain market stop");
+        assert!(!rel_shown("PutDebitSpread", "Market stop", "Short"), "a debit spread always closes both legs");
+        assert!(!rel_shown("PutCalendar", "Market stop", "Vertical"));
+        assert!(!rel_shown("ShortPut", "Limit stop", "Vertical"), "no market stop to replace");
+        assert!(!rel_shown("ShortPut", "Trailing", "Vertical"));
+        // A REL switch left on is not saved where REL cannot take effect.
+        let mut form = filled("PutSpread");
+        form.stop_type = "Short".into();
+        form.rel_flags.rel = true;
+        assert!(form.save().unwrap().stop_flags.stop_rel);
+        form.stop_type = "Vertical".into();
+        assert!(!form.save().unwrap().stop_flags.stop_rel);
     }
 
     #[test]

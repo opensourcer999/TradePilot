@@ -99,7 +99,13 @@ fn option_exchange_currency(symbol: &str) -> (&'static str, &'static str) {
 pub fn underlying_contract(symbol: &str) -> IbContract {
     let (sec_type, exchange) = underlying_market(symbol).unwrap_or(("STK", "SMART"));
     let currency = if sec_type == "IND" { option_exchange_currency(symbol).1 } else { "USD" };
-    IbContract { symbol: symbol.to_string(), sec_type: sec_type.to_string(), exchange: exchange.to_string(), currency: currency.to_string(), ..IbContract::default() }
+    IbContract {
+        symbol: symbol.to_string(),
+        sec_type: sec_type.to_string(),
+        exchange: exchange.to_string(),
+        currency: currency.to_string(),
+        ..IbContract::default()
+    }
 }
 
 /// The contract-details lookup that returns every option of `symbol` expiring on `expiry`.

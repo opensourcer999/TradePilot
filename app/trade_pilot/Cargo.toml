@@ -2,11 +2,10 @@
 name = "trade_pilot"
 # The single source of truth for the app's displayed "V{major}.{minor}.{patch}" version (see
 # `APP_VERSION` in src/app.rs, which derives from this at compile time) and for the Windows
-# FileVersion/ProductVersion resource embedded by build.rs. Per the project's version-bump rule,
-# bump the last number by 1 with every real code change (0.5.0 -> 0.5.1 -> ...); after 9 it rolls over into the
-# middle number (0.5.9 -> 0.6.0, 0.9.9 -> 1.0.0). The built .exe is named
+# FileVersion/ProductVersion resource embedded by build.rs. In the V1.1.X series,
+# increase X by 1 for each code change, up to 99. The built .exe is named
 # TradePilot-V{major}.{minor}.{patch}.exe by build.ps1.
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 publish = false
 license.workspace = true

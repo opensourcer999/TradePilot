@@ -234,8 +234,8 @@ impl App {
                     self.tr("Underlying", "Basiswert"),
                     self.tr("Stop", "Stop"),
                     self.tr("Target", "Ziel"),
-                    "Bid",
                     "Mid",
+                    "Bid",
                     "Ask",
                     self.tr("P/L", "G/V"),
                 ];

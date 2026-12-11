@@ -20,16 +20,16 @@ impl App {
     /// Every refusal is logged here; the caller records the order (its id on the trade, a stop
     /// price ...) only on `Ok`.
     pub(super) fn submit_order(&mut self, order_id: i32, contract: IbContract, order: IbOrder) -> Result<(), OrderBlocked> {
-        let handed_over = self.settings.view_flags.settings_logging_debug.then(|| describe_order(order_id, &contract, &order));
+        let description = describe_order(order_id, &contract, &order);
         let result = self.try_submit_order(order_id, contract, order);
         // Blocked because TWS has no link to IB: said on the screen as well, also for an order the app sends by itself.
         if let (Err(OrderBlocked::IbLinkLost), Some(note)) = (&result, self.order_block_note()) {
             self.show_notice(note.to_string());
         }
-        match (&result, handed_over) {
-            (Err(reason), _) => self.log(&format!("WARNING: order {order_id} NOT sent: {reason}")),
-            (Ok(()), Some(text)) => self.debug(&format!("handed to TWS: {text}")),
-            (Ok(()), None) => {}
+        if let Err(reason) = &result {
+            self.log(&format!("WARNING: order {order_id} NOT sent: {reason}"));
+        } else {
+            self.debug(&format!("handed to TWS: {description}"));
         }
         result
     }
@@ -839,8 +839,9 @@ impl App {
     }
 
     /// A working order of another API client: written to the log with what identifies it. Its order id counts for that client only, so
-    /// it is not compared with the orders of this app.
+    /// it is not compared with the orders of this app; the next order of this app needs a higher one all the same.
     pub(super) fn on_other_client_order(&mut self, info: &broker::OpenOrderInfo) {
+        self.keep_order_ids_above(info.order_id);
         if let super::AllOrdersListing::Listing { other_clients } = &mut self.pending.all_orders {
             *other_clients = other_clients.saturating_add(1);
         }
@@ -877,6 +878,7 @@ impl App {
     /// The status of an order of another API client: a filled or cancelled one no longer works, so it no longer holds back the exit
     /// orders of a trade. Its order id counts for that client only; it is found by its perm id.
     pub(super) fn on_other_client_order_status(&mut self, order_id: i32, client_id: i32, perm_id: Option<i64>, status: &str) {
+        self.keep_order_ids_above(order_id);
         self.debug(&format!("TWS order status of client {client_id}, order {order_id}, perm id {perm_id:?}: {status} - not an order of this app"));
         if let Some(perm_id) = perm_id.filter(|_| order_is_final(status)) {
             self.other_client_orders.retain(|order| order.perm_id != perm_id);
@@ -999,7 +1001,7 @@ impl App {
         } else {
             format!("Reconciliation with TWS: {problems} open trade(s) need attention - see the log")
         };
-        self.log(&summary);
+        self.log_at_level(if problems == 0 { "INFO" } else { "WARN" }, &summary);
         if problems > 0 {
             self.instant.template_status = Some(summary);
         }

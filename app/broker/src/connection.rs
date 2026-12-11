@@ -19,8 +19,8 @@ use crate::{
     OUT_REQ_SEC_DEF_OPT_PARAMS,
 };
 use crate::{
-    mask_account, open_order_combo_legs, open_order_first_field, IN_CURRENT_TIME, OPEN_ORDER_ACCOUNT, OPEN_ORDER_PERM_ID, OUT_REQ_CURRENT_TIME,
-    PORTFOLIO_ACCOUNT,
+    mask_account, open_order_combo_legs, open_order_first_field, IN_CURRENT_TIME, IN_NEXT_VALID_ID, OPEN_ORDER_ACCOUNT, OPEN_ORDER_PERM_ID,
+    OUT_REQ_CURRENT_TIME, OUT_REQ_IDS, PORTFOLIO_ACCOUNT,
 };
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -121,12 +121,7 @@ fn start_api_session(stream: &mut TcpStream, server_version: u32, client_id: i32
         let message_fields = parse_incoming_message(&message, server_version_num);
         match message_fields.first().map(String::as_str) {
             Some("9") => {
-                let id = message_fields
-                    .get(2)
-                    .and_then(|id| id.parse::<i32>().ok())
-                    .filter(|id| *id >= 0)
-                    .ok_or_else(|| "Invalid TWS nextValidId acknowledgement".to_string())?;
-                next_order_id = id;
+                next_order_id = parse_next_valid_id(&message_fields).ok_or_else(|| "Invalid TWS nextValidId acknowledgement".to_string())?;
                 let _ = sender.send(TwsEvent::Connected { server_version: server_version.to_string() });
                 break;
             }
@@ -148,6 +143,11 @@ fn start_api_session(stream: &mut TcpStream, server_version: u32, client_id: i32
     }
     let _ = sender.send(TwsEvent::NextOrderId(next_order_id));
     Ok(())
+}
+
+/// The order id of a `nextValidId` message (message id, version, order id); `None` when it is missing or negative.
+fn parse_next_valid_id(fields: &[String]) -> Option<i32> {
+    fields.get(2).and_then(|id| id.trim().parse::<i32>().ok()).filter(|id| *id >= 0)
 }
 
 /// The requests every session begins with: account summary, positions and today's executions.
@@ -176,7 +176,7 @@ fn request_initial_data(stream: &mut TcpStream, server_version_num: i32, sender:
 }
 
 /// Sends one command of the app to TWS.
-fn send_command(stream: &mut TcpStream, server_version_num: i32, command: TwsCommand) -> io::Result<()> {
+pub(crate) fn send_command(stream: &mut TcpStream, server_version_num: i32, command: TwsCommand) -> io::Result<()> {
     match command {
         TwsCommand::RequestMarketData { req_id, contract } => {
             send_outgoing_message(stream, server_version_num, OUT_REQ_MKT_DATA, &encode_req_mkt_data(server_version_num, req_id, &contract))
@@ -190,6 +190,7 @@ fn send_command(stream: &mut TcpStream, server_version_num: i32, command: TwsCom
         }
         TwsCommand::RequestOpenOrders => send_outgoing_message(stream, server_version_num, OUT_REQ_OPEN_ORDERS, &encode_req_open_orders()),
         TwsCommand::RequestAllOpenOrders => send_outgoing_message(stream, server_version_num, OUT_REQ_ALL_OPEN_ORDERS, &encode_req_open_orders()),
+        TwsCommand::RequestNextOrderId => send_outgoing_message(stream, server_version_num, OUT_REQ_IDS, &["1".into(), "1".into()]),
         TwsCommand::RequestCurrentTime => send_outgoing_message(stream, server_version_num, OUT_REQ_CURRENT_TIME, &["1".to_string()]),
         TwsCommand::RequestExecutions => send_outgoing_message(
             stream,
@@ -313,6 +314,11 @@ pub(crate) fn handle_incoming_message(
                 },
                 TwsEvent::Portfolio,
             );
+            let _ = sender.send(event);
+        }
+        Some(id) if id.parse::<i32>() == Ok(IN_NEXT_VALID_ID) => {
+            let event = parse_next_valid_id(message_fields)
+                .map_or_else(|| TwsEvent::Log("Malformed TWS nextValidId message: no order id".into()), TwsEvent::NextOrderId);
             let _ = sender.send(event);
         }
         // `currentTime`: 49, version, the time in seconds since 1970.

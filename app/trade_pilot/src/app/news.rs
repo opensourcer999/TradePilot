@@ -212,12 +212,16 @@ impl App {
                 ui.horizontal(|ui| {
                     badge(ui, self.tr("NEWS", "NEWS"));
                     ui.label(RichText::new(title).strong().color(text_primary()));
-                    ui.label(RichText::new(newest).color(muted_text()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // "×" is in every font; the heavier cross signs are not and showed as an empty box.
                         let cross = egui::Button::new(RichText::new("\u{d7}").size(18.0).color(text_primary())).frame(false);
                         dismiss = ui.add(cross).on_hover_text(self.tr("Dismiss", "Ausblenden")).clicked();
                         show = ui.add(crate::widgets::MetalButton::new(self.tr("Show news", "Nachrichten anzeigen"))).clicked();
+                        // The headline gets what the buttons leave and is cut off with "…": a long one would otherwise widen the
+                        // bar, and with it the whole Dashboard, past the window.
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(egui::Label::new(RichText::new(newest.as_str()).color(muted_text())).truncate()).on_hover_text(newest.as_str());
+                        });
                     });
                 });
             });
@@ -237,7 +241,8 @@ impl App {
         let Some(receiver) = &self.news.receiver else { return };
         match receiver.try_recv() {
             Ok(Ok(loaded)) => {
-                self.log(&format!("News: {} items loaded", loaded.items.len()));
+                let count = loaded.items.len();
+                self.log(&format!("News: {count} items loaded"));
                 for source in &loaded.failed_sources {
                     self.log(&format!("News: could not read {source}"));
                 }

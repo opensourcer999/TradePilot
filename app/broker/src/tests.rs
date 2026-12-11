@@ -1527,3 +1527,28 @@ fn the_stop_price_of_a_trailing_stop_is_read_after_the_reference_price_type() {
     plain[65] = "2.5".into();
     assert_eq!(open_order_trail_stop_price(&plain, 200), Some(2.5));
 }
+
+#[test]
+fn the_next_order_id_is_read_during_a_session_as_well() {
+    let (sender, receiver) = mpsc::channel();
+    for id in ["4298", "", "-1"] {
+        let fields = ["9", "1", id].map(String::from).to_vec();
+        assert!(crate::connection::handle_incoming_message(&fields, 200, 1, &sender).is_ok(), "a bad id does not end the session");
+    }
+    let events: Vec<TwsEvent> = receiver.try_iter().collect();
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events.first(), Some(TwsEvent::NextOrderId(4298))));
+    assert!(events.iter().skip(1).all(|e| matches!(e, TwsEvent::Log(line) if line.contains("Malformed TWS nextValidId"))));
+}
+
+#[test]
+fn the_next_order_id_is_requested_as_the_ib_client_does() {
+    // IB's client: `reqIds` is 8, version 1, then the number of ids.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(address).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    crate::connection::send_command(&mut client, 200, TwsCommand::RequestNextOrderId).unwrap();
+    let frame = read_api_frame(&mut server, Instant::now() + Duration::from_secs(2)).unwrap().unwrap();
+    assert_eq!(&fields(&frame)[..3], &["8", "1", "1"]);
+}

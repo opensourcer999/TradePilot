@@ -295,6 +295,27 @@ mod tests {
         });
         assert!(app.news.translation.queued.contains(&key_of("en|de", "Stocks soar")), "{:?}", app.news.translation.queued);
     }
+
+    #[test]
+    fn a_headline_longer_than_the_window_is_cut_off_and_never_widens_the_dashboard() {
+        let mut app = german_app();
+        app.news.items = vec![titled(&"Markets move on a very long headline ".repeat(20), Region::De)];
+        app.news.seen = Some(crate::app::news::SeenNews { up_to: Some(0) });
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut widths = (0.0_f32, 0.0_f32);
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(screen), ..egui::RawInput::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let room = ui.available_width();
+                    let used = ui.scope(|ui| app.news_bulletin(ui)).response.rect.width();
+                    widths = (room, used);
+                });
+            });
+        }
+        assert!(widths.1 <= widths.0 + 0.5, "the bar takes {} of {} wide", widths.1, widths.0);
+    }
+
     #[test]
     fn an_answer_goes_into_the_cache_and_a_failure_pauses_the_requests() {
         let mut app = german_app();

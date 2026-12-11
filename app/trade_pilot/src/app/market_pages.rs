@@ -206,6 +206,29 @@ impl App {
         self.portfolio.iter().find(|row| row.con_id == con_id && row.account == position.account).filter(|row| portfolio_matches(position, row))
     }
 
+    /// The legs of `trade` valued at the price TWS gives each in its portfolio (`updatePortfolio`, sent about every three minutes):
+    /// bid and ask both that price. Only for showing a trade whose options get no live quotes (no market data subscription);
+    /// `None` unless every held leg has a portfolio row that matches its position.
+    pub(super) fn portfolio_legs(&self, trade: &crate::storage::StoredTrade) -> Option<crate::trade_live::TradeLegs> {
+        let leg = |stored: Option<&crate::storage::StoredLeg>| -> Option<Option<crate::trade_live::LiveLeg>> {
+            let Some(stored) = stored else { return Some(None) };
+            let strike: Decimal = stored.strike.parse().ok()?;
+            let position = self.positions.iter().find(|p| p.account == trade.account && p.contract_id.trim().parse::<i32>().ok() == Some(stored.con_id))?;
+            let price = dec(self.portfolio_row_of(position)?.market_price).filter(|price| *price >= Decimal::ZERO)?;
+            Some(Some(crate::trade_live::LiveLeg { strike, quote: Some(crate::trade_live::LegQuote { bid: price, ask: Some(price), delta: None }) }))
+        };
+        let legs = crate::trade_live::TradeLegs {
+            short_put: leg(trade.short_put.as_ref())?,
+            long_put: leg(trade.long_put.as_ref())?,
+            short_call: leg(trade.short_call.as_ref())?,
+            long_call: leg(trade.long_call.as_ref())?,
+            put_ratio: trade.put_ratio.max(1),
+            call_ratio: trade.call_ratio.max(1),
+        };
+        let any = legs.short_put.is_some() || legs.long_put.is_some() || legs.short_call.is_some() || legs.long_call.is_some();
+        any.then_some(legs)
+    }
+
     /// The price, market value and profit of a position: as TWS values it when it has (the portfolio), else worked out from the quote
     /// of its option while the app has one; `None` for the parts nothing is known of.
     pub(super) fn position_figures(&self, position: &broker::Position) -> (Option<f64>, Option<crate::position_value::PositionValue>) {

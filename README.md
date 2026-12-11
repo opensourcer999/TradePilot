@@ -17,8 +17,8 @@ TradePilot is an independent project and is not affiliated with or endorsed by I
 Brokers.
 
 **Orders are sent only when the connected account matches the chosen mode:** a paper
-trading account in Paper Trading, a live account in Live. In Live every order is limited
-to 1 contract. Try everything in Paper Trading first. TradePilot is not investment advice;
+trading account in Paper Trading, a live account in Live. In Live an order is limited
+to 1 contract unless you raise the limit (Settings > Safety Features, up to 10). Try everything in Paper Trading first. TradePilot is not investment advice;
 use it at your own risk.
 
 ## Features
@@ -38,6 +38,7 @@ use it at your own risk.
 - **Dashboard and reports:** live P/L, premium sold and captured, PCR, win rate, delta,
   today's trades, reports with equity curve, daily view and CSV export; trade history
   rebuilt from TWS executions. This includes trades opened or closed elsewhere (another computer, by hand in TWS); a warning is raised when TWS no longer holds the options of an open trade.
+  A trade whose options get no live quotes (no market data subscription) is shown at the prices of the TWS portfolio and marked as such.
 - **Live data:** index quotes with the VIX9D/VIX ratio, and the open positions with price, market value and profit or loss (amount and percent) as TWS values them.
 - **Positions without a trade:** option positions TWS holds that no open trade of TradePilot accounts for (opened by hand in
   TWS, by another program or on another computer) are listed with their DTE and the part that has no trade. Ticking the legs
@@ -71,7 +72,7 @@ use it at your own risk.
 ## Safety
 
 - Every order takes one path to TWS: the safety gate (the account matches the Live/Paper
-  mode, kill switch off), the risk check (maximum order quantity, 1 contract in Live), then
+  mode, kill switch off), the risk check (maximum order quantity, in Live 1 contract unless raised in the settings), then
   the hand-over to the connection. An
   order that is refused or cannot be handed over is logged as `WARNING: order N NOT sent`
   and never recorded on a trade.
@@ -89,7 +90,15 @@ use it at your own risk.
 - The **kill switch** (Instant Order page) blocks every further order and cancels every
   order of TradePilot that may still be working, including stops; the log names the open
   trades left without a stop.
-- A template trade is saved and counted only once TWS reports it completely filled.
+- A template trade is saved and counted once TWS reports it completely filled. If its order ends
+  with only a part filled, the trade is saved for the filled contracts and gets its stop and target.
+- Other programs may trade through the same TWS: the id of every new order stays above all order
+  ids TWS has reported. If TWS still refuses one as a duplicate, see code 103 under
+  "Messages of TWS and what TradePilot does".
+- Only one TradePilot runs on a computer at a time: two would place exit orders for the same
+  trades. A second start says so and brings the open window to the front. The running app
+  holds a lock on `tradepilot.lock` in the data folder, which the system releases when the
+  app ends, also after a crash.
 
 ## Requirements
 
@@ -265,6 +274,7 @@ logged as a warning ("unknown TWS notice, not handled") and otherwise ignored.
 | 2103, 2105 | A market data or historical data farm is disconnected | Warning in the log. When the last broken live farm is back (2104), every price is requested again. |
 | 2104, 2106, 2158 / 2107, 2108 | A farm is connected / idle but available | Nothing (informational). |
 | 2100, 2101 | The account updates of this client stopped or cannot start | Warning; the portfolio values of TWS are dropped, live positions are valued from option quotes where available. |
+| 103 | An order id is not higher than that of an earlier order | The order counts as not accepted: a warning on the screen and in the log, and a stop or target refused this way is taken off the trade. TradePilot asks TWS for the next valid id. It does not send a stop or target again by itself; a scheduled entry tries again within its window. |
 | 100, 10197 | Message rate exceeded / no market data during a competing session | Warning in the log. |
 
 After every gap in which TradePilot heard nothing from TWS (a restart, a lost session, TWS without
@@ -305,6 +315,20 @@ as `<file>.unreadable-<date-time>`, never overwritten, and saving is blocked if 
 fails. The folder can be changed under Settings ("Database and log file storage
 location"); it applies from the next start. This data and any credentials do not belong in
 a public repository.
+
+TradePilot appends messages to one file per local calendar day (`TradePilot-DD-MM-YYYY.log`).
+Under Settings > General / Broker > Logs, use **Choose folder** or enter an absolute
+path in **Log folder**, then save the settings to use it immediately. Windows and macOS
+use their system dialogs. On Linux the dialog uses the desktop portal or Zenity. Leave the field blank to use the `logs`
+subfolder of the data location. The setting is saved separately for Live and Paper Trading.
+The Logs page shows the active log folder in the upper-right corner. Log entries use
+local timestamps in `DD.MM.YYYY HH:MM:SS` format.
+Daily logs and the text export contain the complete INFO, WARN and DEBUG messages
+regardless of the log level selected for the in-app view. Messages may include broker
+responses, account identifiers and local paths. For TWS error 10168, the log also
+identifies the affected instrument and request when the ID can be matched. Clearing
+the log view leaves files intact. The first entry after each start is preceded by a
+`------------ Restart: HH:MM:SS ------------` line in the daily log.
 
 ## Project structure
 

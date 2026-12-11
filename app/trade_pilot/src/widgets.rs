@@ -935,8 +935,7 @@ pub fn arranged_table(
     let rows: Vec<Vec<TableCell>> = rows.iter().map(|row| order.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
     let select = selection.unwrap_or_default();
     let keep_customized = crate::column_order::has_custom_widths(id);
-    let (clicks, edit) =
-        table_core(ui, id, &arranged, &rows, (selection.is_some(), select.selected, select.ticked, select.locked), true, keep_customized);
+    let (clicks, edit) = table_core(ui, id, &arranged, &rows, (selection.is_some(), select.selected, select.ticked, select.locked), true, keep_customized);
     if let Some((from, to)) = edit.moved {
         crate::column_order::move_column(id, keys, from, to);
         ui.ctx().request_repaint();
@@ -1032,16 +1031,10 @@ fn resize_grip(ui: &egui::Ui, cell: egui::Rect, spacing_x: f32, table_id: egui::
 /// `min_width` ("Mobile Friendly Grid" drops early, at the `font * 3.5` a reader needs); once the person has sized a
 /// column by hand (`keep_customized`) only when not even the bare 24pt floor fits any more - a column they made narrow
 /// on purpose stays, at that floor.
-fn table_columns_and_rows(
-    columns: &[TableColumn],
-    rows: &[Vec<TableCell>],
-    room: f32,
-    min_width: f32,
-    spacing_x: f32,
-    keep_customized: bool,
-) -> TableFit {
+fn table_columns_and_rows(columns: &[TableColumn], rows: &[Vec<TableCell>], room: f32, min_width: f32, spacing_x: f32, keep_customized: bool) -> TableFit {
     let all_weights: Vec<f32> = columns.iter().map(|c| c.weight).collect();
-    let shown: Vec<usize> = if keep_customized { columns_at_floor(columns.len(), room, spacing_x) } else { visible_columns(&all_weights, room, min_width, spacing_x) };
+    let shown: Vec<usize> =
+        if keep_customized { columns_at_floor(columns.len(), room, spacing_x) } else { visible_columns(&all_weights, room, min_width, spacing_x) };
     let shown_columns: Vec<TableColumn> = shown.iter().filter_map(|i| columns.get(*i).cloned()).collect();
     let shown_rows: Vec<Vec<TableCell>> = rows.iter().map(|row| shown.iter().filter_map(|i| row.get(*i).cloned()).collect()).collect();
     let usable = (room - spacing_x * (shown_columns.len().to_f32().unwrap_or(0.0) - 1.0)).max(0.0);
@@ -1286,11 +1279,14 @@ pub struct TradeRowView {
     pub profit_color: Color32,
     /// "Open", "Expired": the status dot and its hover text; a trade that is not open is muted.
     pub status: String,
+    /// Set when Mid and the profit are not live quotes but TWS's portfolio prices: what to say about it (shown on both cells,
+    /// which are then marked with "*").
+    pub value_note: Option<String>,
 }
 
 /// The Dashboard's list of the trades this app opened today, with live bid, mid, ask and profit.
 /// `titles` are the fifteen column headers (Trade, Order Ref, Strikes, Expiry, DTE, Qty, Open, Underlying Entry,
-/// Underlying, Stop, Target, Bid, Mid, Ask, P/L).
+/// Underlying, Stop, Target, Mid, Bid, Ask, P/L).
 /// The list of today's trades. The result holds the stored indexes of the trades clicked and double-clicked in this
 /// frame (see `next_selection`). `selected` is shown with a tick.
 pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 15], selected: Option<usize>) -> RowClicks {
@@ -1325,10 +1321,19 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 15],
                     None => plain(&r.stop),
                 },
                 plain(&r.target),
+                match &r.value_note {
+                    Some(note) => TableCell { text: format!("{} *", r.mid), color: muted, hover: Some(note.clone()), ..TableCell::default() },
+                    None => plain(&r.mid),
+                },
                 plain(&r.bid),
-                plain(&r.mid),
                 plain(&r.ask),
-                TableCell { text: r.profit.clone(), color: Some(r.profit_color), strong: true, ..TableCell::default() },
+                TableCell {
+                    text: if r.value_note.is_some() { format!("{} *", r.profit) } else { r.profit.clone() },
+                    color: Some(r.profit_color),
+                    strong: true,
+                    hover: r.value_note.clone(),
+                    ..TableCell::default()
+                },
             ]
         })
         .collect();
@@ -1336,7 +1341,7 @@ pub fn trade_table(ui: &mut egui::Ui, rows: &[TradeRowView], titles: [&str; 15],
     // Only an open trade can be selected (its buttons are under the list); a closed one has nothing to act on.
     let locked: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.status != crate::trade_summary::TradeStatus::Open.as_str()).map(|(i, _)| i).collect();
     let keys =
-        ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask", "profit"];
+        ["trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "mid", "bid", "ask", "profit"];
     let clicks = arranged_table(ui, "trade_table", &keys, &columns, &cells, Some(RowSelection { selected: position, ticked: &[], locked: &locked }));
     let index_of = |row: Option<usize>| row.and_then(|row| rows.get(row)).map(|r| r.index);
     RowClicks { clicked: index_of(clicks.clicked), double_clicked: index_of(clicks.double_clicked) }
@@ -1690,11 +1695,36 @@ pub fn market_badge_fill(up: bool) -> Color32 {
     }
 }
 
-/// A small curve: a line over a soft fill in the colour of the day (green above the reference, red below), a dashed
-/// reference line, and a dot at the newest value. Nothing is drawn for fewer than two values.
+/// The pieces of a curve to draw, each with whether it lies at or above `base` (green) or below it (red): a step that
+/// crosses `base` is split where it crosses, so the colour changes exactly at the reference line. `points` are the
+/// screen positions of `values`. Without a reference every piece is "above".
+#[must_use]
+pub fn sparkline_pieces(values: &[f64], points: &[egui::Pos2], base: Option<f64>) -> Vec<(egui::Pos2, egui::Pos2, bool)> {
+    let above = |value: f64| base.is_none_or(|base| value >= base);
+    let mut pieces = Vec::new();
+    for (step, at) in points.windows(2).zip(values.windows(2)) {
+        let ([a, b], [va, vb]) = (step, at) else { continue };
+        let (a_up, b_up) = (above(*va), above(*vb));
+        match base.filter(|_| a_up != b_up) {
+            Some(base) => {
+                let share = ((base - va) / (vb - va)).to_f32().unwrap_or(0.5).clamp(0.0, 1.0);
+                let cross = a.lerp(*b, share);
+                pieces.push((*a, cross, a_up));
+                pieces.push((cross, *b, b_up));
+            }
+            None => pieces.push((*a, *b, a_up)),
+        }
+    }
+    pieces
+}
+
+/// A small curve drawn against its reference (the prior close) like a baseline chart: green where it is at or above the
+/// reference, red where it is below, each part filled softly towards the dashed reference line, and a dot at the newest
+/// value. The frame takes the colour of the day. Nothing is drawn for fewer than two values.
 pub fn sparkline(ui: &mut egui::Ui, values: &[f64], base: Option<f64>, size: egui::Vec2) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let up = match (values.last(), base.or_else(|| values.first().copied())) {
+    let reference = base.or_else(|| values.first().copied());
+    let up = match (values.last(), reference) {
         (Some(last), Some(start)) => *last >= start,
         _ => true,
     };
@@ -1703,29 +1733,33 @@ pub fn sparkline(ui: &mut egui::Ui, values: &[f64], base: Option<f64>, size: egu
     painter.rect_filled(rect, 6.0, color.gamma_multiply(0.10));
     painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, color.gamma_multiply(0.35)));
     let inner = rect.shrink2(egui::vec2(6.0, 5.0));
-    let (points, base_y) = sparkline_points(values, base, inner);
+    let (points, base_y) = sparkline_points(values, reference, inner);
     if points.len() < 2 {
         return response;
     }
-    if let Some(y) = base_y {
+    if let (Some(y), Some(_)) = (base_y, base) {
         let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(150).gamma_multiply(0.6));
         painter.extend(egui::Shape::dashed_line(&[egui::pos2(inner.left(), y), egui::pos2(inner.right(), y)], stroke, 3.0, 3.0));
     }
+    // The fill runs to the reference line; one outside the curve's range is held at the edge of the box it lies beyond.
+    let all_above = reference.is_none_or(|reference| values.iter().all(|v| *v >= reference));
+    let fill_to = base_y.unwrap_or(if all_above { inner.bottom() } else { inner.top() });
+    let pieces = sparkline_pieces(values, &points, reference);
     let mut fill = egui::Mesh::default();
-    let (top, bottom) = (color.gamma_multiply(0.40), Color32::TRANSPARENT);
-    for pair in points.windows(2) {
-        if let [a, b] = pair {
-            let first = u32::try_from(fill.vertices.len()).unwrap_or(0);
-            fill.colored_vertex(*a, top);
-            fill.colored_vertex(*b, top);
-            fill.colored_vertex(egui::pos2(b.x, inner.bottom()), bottom);
-            fill.colored_vertex(egui::pos2(a.x, inner.bottom()), bottom);
-            fill.add_triangle(first, first + 1, first + 2);
-            fill.add_triangle(first, first + 2, first + 3);
-        }
+    for (a, b, above) in &pieces {
+        let first = u32::try_from(fill.vertices.len()).unwrap_or(0);
+        let strong = market_badge_fill(*above).gamma_multiply(0.40);
+        fill.colored_vertex(*a, strong);
+        fill.colored_vertex(*b, strong);
+        fill.colored_vertex(egui::pos2(b.x, fill_to), Color32::TRANSPARENT);
+        fill.colored_vertex(egui::pos2(a.x, fill_to), Color32::TRANSPARENT);
+        fill.add_triangle(first, first + 1, first + 2);
+        fill.add_triangle(first, first + 2, first + 3);
     }
     painter.add(egui::Shape::mesh(fill));
-    painter.add(egui::Shape::line(points.clone(), egui::Stroke::new(1.6_f32, color)));
+    for (a, b, above) in &pieces {
+        painter.line_segment([*a, *b], egui::Stroke::new(1.6_f32, market_badge_fill(*above)));
+    }
     if let Some(last) = points.last() {
         painter.circle_filled(*last, 3.0, color);
         painter.circle_stroke(*last, 3.0, egui::Stroke::new(1.2_f32, Color32::from_white_alpha(200)));
@@ -2196,11 +2230,24 @@ mod tests {
         let ctx = egui::Context::default();
         let id = "test_real_trade_table";
         let keys = [
-            "trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask",
+            "trade",
+            "order_ref",
+            "strikes",
+            "expiry",
+            "dte",
+            "qty",
+            "open",
+            "underlying_open",
+            "underlying_now",
+            "stop",
+            "target",
+            "mid",
+            "bid",
+            "ask",
             "profit",
         ];
         let titles =
-            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Bid", "Mid", "Ask", "G/V"];
+            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Mid", "Bid", "Ask", "G/V"];
         let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
         let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (t, w))| TableColumn::new(*t, w, i >= 4)).collect();
         let row = vec![TableCell::new("x"); 15];
@@ -2278,10 +2325,21 @@ mod tests {
         });
         let rects = LAST_METAL_FRAME_RECTS.with(|cell| cell.borrow().clone());
         let last_two = &rects[rects.len() - 2..];
-        assert!(
-            (last_two[0].width() - last_two[1].width()).abs() < 0.5,
-            "the empty-state card is a different width than the table card: {last_two:?}"
-        );
+        assert!((last_two[0].width() - last_two[1].width()).abs() < 0.5, "the empty-state card is a different width than the table card: {last_two:?}");
+    }
+
+    #[test]
+    fn a_curve_is_green_above_its_reference_red_below_and_split_exactly_where_it_crosses() {
+        let values = [102.0, 101.0, 99.0, 98.0];
+        let points: Vec<egui::Pos2> = (0_u16..4).map(|i| egui::pos2(f32::from(i) * 10.0, 0.0)).collect();
+        let pieces = sparkline_pieces(&values, &points, Some(100.0));
+        let colours: Vec<bool> = pieces.iter().map(|(_, _, above)| *above).collect();
+        assert_eq!(colours, [true, true, false, false], "above, above up to the crossing, below from it, below");
+        // 101 -> 99 crosses 100 half way: at x = 15.
+        assert!((pieces[1].1.x - 15.0).abs() < 1e-3 && (pieces[2].0.x - 15.0).abs() < 1e-3, "{pieces:?}");
+        assert!(sparkline_pieces(&values, &points, None).iter().all(|(_, _, above)| *above), "no reference: one colour");
+        assert!(sparkline_pieces(&values, &points, Some(90.0)).iter().all(|(_, _, above)| *above), "all above");
+        assert!(sparkline_pieces(&values, &points, Some(110.0)).iter().all(|(_, _, above)| !*above), "all below");
     }
 
     #[test]
@@ -2301,12 +2359,25 @@ mod tests {
         let ctx = egui::Context::default();
         let id = "test_resized_trade_table";
         let keys = [
-            "trade", "order_ref", "strikes", "expiry", "dte", "qty", "open", "underlying_open", "underlying_now", "stop", "target", "bid", "mid", "ask",
+            "trade",
+            "order_ref",
+            "strikes",
+            "expiry",
+            "dte",
+            "qty",
+            "open",
+            "underlying_open",
+            "underlying_now",
+            "stop",
+            "target",
+            "mid",
+            "bid",
+            "ask",
             "profit",
         ];
         crate::column_order::set_widths(id, &[("strikes", 2.127), ("dte", 0.39), ("order_ref", 1.359), ("expiry", 1.923)], false);
         let titles =
-            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Bid", "Mid", "Ask", "G/V"];
+            ["Trade", "Order-Ref", "Strikes", "Verfall", "DTE", "Menge", "Einstieg", "Startkurs", "Basiswert", "Stop", "Ziel", "Mid", "Bid", "Ask", "G/V"];
         let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
         let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (t, w))| TableColumn::new(*t, w, i >= 4)).collect();
         let row = vec![TableCell::new("x"); 15];

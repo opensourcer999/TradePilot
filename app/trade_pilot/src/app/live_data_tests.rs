@@ -8,6 +8,7 @@ mod dashboard_and_logs;
 mod dashboard_rows_and_instant_order;
 mod exit_changes_and_reentries;
 mod market_data_and_connection;
+mod order_ids;
 mod orders_and_exits;
 mod reports_mails_and_closing;
 mod schedules;
@@ -29,7 +30,7 @@ fn connected_app() -> (App, mpsc::Receiver<TwsCommand>) {
     let mut app = App::new(Some("test".to_string()), None);
     // A fixed moment (Monday 16-11-2026, the session is open): the tests must not depend on the day or the hour they run on.
     app.clock = Box::new(crate::clock::TestClock::at_new_york(chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(11, 0, 0).unwrap()));
-    app.log_path = None;
+    app.log_dir = None;
     // Independent of the mode the user last chose (`mode.json`).
     app.link.trading_live = false;
     let (sender, receiver) = mpsc::channel();
@@ -825,7 +826,7 @@ fn push_vix(app: &mut App, last: f64) {
 /// An `App` with no TWS session at all (as after start or a connection loss).
 fn offline_app(mode: &str) -> App {
     let mut app = App::new(Some("test".to_string()), None);
-    app.log_path = None;
+    app.log_dir = None;
     app.settings.settings_maintain_connection = mode.to_string();
     app
 }

@@ -38,6 +38,65 @@ fn a_row_shows_no_value_once_tws_reports_no_position_left_for_its_trade() {
 }
 
 #[test]
+fn a_trade_without_live_quotes_is_valued_at_the_tws_portfolio_prices_and_says_so() {
+    let (mut app, _commands) = connected_app();
+    // A DAX put spread sold for 63.32 (multiplier 5); TWS sends no live quotes for it (no EUREX subscription).
+    let dax = StoredTrade {
+        symbol: "DAX".into(),
+        strikes: "24700/24100 P".into(),
+        qty: 1,
+        multiplier: 5,
+        price_open: Decimal::from_str_exact("63.32").unwrap(),
+        short_put: Some(StoredLeg { con_id: 21, strike: "24700".into() }),
+        long_put: Some(StoredLeg { con_id: 22, strike: "24100".into() }),
+        ..stored_put_spread()
+    };
+    app.trades_stored.push(dax.clone());
+    let position = |con_id: i32, quantity: f64, average_cost: f64| broker::Position {
+        account: dax.account.clone(),
+        contract_id: con_id.to_string(),
+        symbol: "DAX".into(),
+        security_type: "OPT".into(),
+        expiry: dax.expiry.clone(),
+        strike: 0.0,
+        right: "P".into(),
+        multiplier: Some(5.0),
+        quantity,
+        average_cost: Some(average_cost),
+    };
+    app.tws_sender.send(TwsEvent::Position(position(21, -1.0, 1002.3))).unwrap();
+    app.tws_sender.send(TwsEvent::Position(position(22, 1.0, 685.7))).unwrap();
+    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.poll_tws();
+    let row = app.trade_row_views().into_iter().next().unwrap();
+    assert_eq!((row.mid.as_str(), row.profit.as_str(), row.value_note.is_some()), ("-", "-", false), "nothing known yet");
+
+    let portfolio = |con_id: i32, quantity: f64, market_price: f64, average_cost: f64| broker::PortfolioRow {
+        account: dax.account.clone(),
+        con_id,
+        quantity,
+        market_price,
+        market_value: quantity * market_price * 5.0,
+        average_cost,
+        unrealized_pnl: 0.0,
+    };
+    app.tws_sender.send(TwsEvent::Portfolio(portfolio(21, -1.0, 90.0, 1002.3))).unwrap();
+    app.tws_sender.send(TwsEvent::Portfolio(portfolio(22, 1.0, 48.0, 685.7))).unwrap();
+    app.poll_tws();
+    // Closing costs 90 - 48 = 42 per unit: (63.32 - 42) x 1 x 5 = 106.60, shown in euros.
+    let row = app.trade_row_views().into_iter().next().unwrap();
+    assert_eq!((row.bid.as_str(), row.mid.as_str(), row.ask.as_str()), ("-", "42.00", "-"), "no live bid or ask is made up");
+    assert_eq!(row.profit, "106.60 EUR");
+    assert!(row.value_note.is_some());
+
+    // Live quotes arrive: they are shown instead, and the note goes.
+    app.chains.contracts.push(quoted_option(21, "P", 24700.0, 89.0, 91.0, -0.3));
+    app.chains.contracts.push(quoted_option(22, "P", 24100.0, 47.0, 49.0, -0.1));
+    let row = app.trade_row_views().into_iter().next().unwrap();
+    assert_eq!((row.bid.as_str(), row.ask.as_str(), row.value_note.is_some()), ("40.00", "44.00", false));
+}
+
+#[test]
 fn a_leg_con_id_stored_as_zero_is_fixed_from_its_own_execution_or_the_chain() {
     let (mut app, _commands) = connected_app();
     let mut trade = stored_put_spread();

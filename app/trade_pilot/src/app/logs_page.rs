@@ -4,41 +4,34 @@ use super::{card_bg, debug_log_color, fs, text_primary, App, RichText};
 use eframe::egui;
 
 impl App {
-    /// Empties the log on the screen and the log file; a file that cannot be emptied is said in the log.
+    /// Clears the on-screen log.
     pub(super) fn clear_logs(&mut self) {
         self.log_lines.clear();
         self.ui_state.log_view = None;
-        if let Some(path) = self.log_path.clone() {
-            if let Err(error) = fs::write(&path, "") {
-                self.log(&format!("Could not empty the log file {}: {error}", path.display()));
-            }
-        }
     }
 
-    /// Asks before the logs are cleared (on the screen and in the log file): that cannot be undone.
     pub(super) fn clear_logs_dialog(&mut self, ctx: &egui::Context) {
         if !self.ui_state.confirm_clear_logs {
             return;
         }
         let (mut yes, mut no) = (false, false);
-        egui::Window::new(self.tr("Clear the logs?", "Protokolle löschen?"))
+        egui::Window::new(self.tr("Clear the log view?", "Protokollansicht leeren?"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
                 ui.label(self.tr(
-                    "All lines of the log are removed, on the screen and in the log file. This cannot be undone.",
-                    "Alle Zeilen des Protokolls werden gelöscht, auf dem Bildschirm und in der Protokolldatei. Das lässt sich nicht rückgängig machen.",
+                    "The log view will be cleared. Entries already written stay in the log files.",
+                    "Die Protokollansicht wird geleert. Bereits geschriebene Einträge bleiben in den Protokolldateien erhalten.",
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    yes = ui.add(crate::widgets::MetalButton::new(self.tr("Yes, clear the logs", "Ja, Protokolle löschen")).fill(crate::theme::RED)).clicked();
+                    yes = ui.add(crate::widgets::MetalButton::new(self.tr("Yes, clear the view", "Ja, Ansicht leeren")).fill(crate::theme::RED)).clicked();
                     no = ui.add(crate::widgets::MetalButton::new(self.tr("No, keep them", "Nein, behalten"))).clicked();
                 });
             });
         if yes {
             self.clear_logs();
-            self.log("Logs cleared by the user");
         }
         if yes || no {
             self.ui_state.confirm_clear_logs = false;
@@ -56,14 +49,23 @@ impl App {
                 self.ui_state.confirm_clear_logs = true;
             }
             if ui.add(crate::widgets::MetalButton::new(self.tr("Export to .TXT file", "Als .TXT-Datei exportieren"))).clicked() {
-                if let Some(path) = self.log_path.clone() {
-                    let export_path = path.with_file_name("app-export.txt");
-                    let contents: String = self.log_lines.iter().rev().cloned().collect::<Vec<_>>().join("\n");
+                if let Some(path) = self.log_dir.clone() {
+                    let export_path = path.join("app-export.txt");
+                    let contents: String = self.file_log_lines.iter().rev().cloned().collect::<Vec<_>>().join("\n");
                     match fs::write(&export_path, contents) {
                         Ok(()) => self.log(&format!("Exported logs to {}", export_path.display())),
                         Err(error) => self.log(&format!("Could not export logs: {error}")),
                     }
                 }
+            }
+            if let Some(dir) = &self.log_dir {
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let path = dir.to_string_lossy();
+                    let title = self.tr("Log folder", "Protokollordner");
+                    let label = RichText::new(format!("{title}: {path}")).small().color(egui::Color32::from_gray(160));
+                    ui.add(egui::Label::new(label).truncate()).on_hover_text(path.as_ref());
+                });
             }
         });
         ui.add_space(10.0);

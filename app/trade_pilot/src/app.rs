@@ -17,6 +17,7 @@ mod market_pages;
 mod news;
 mod news_translate;
 mod notify;
+mod order_ids;
 mod orders;
 mod reentry;
 mod reports_page;
@@ -59,7 +60,7 @@ use crate::schedule_run::{
 use crate::storage;
 use crate::storage::{
     append_execution, append_log, append_trade, executions_path, list_backups, load_commissions, load_executions, load_settings, load_trades,
-    load_trading_mode, log_path, mode_dir, seed_mode_dir, settings_path, trades_path, update_trade, write_backup, write_settings, write_trading_mode,
+    load_trading_mode, log_directory, mode_dir, seed_mode_dir, settings_path, trades_path, update_trade, write_backup, write_settings, write_trading_mode,
     AlertFlags, ConvertFlags, ExitLevels, MailFlags, MiscFlags, NotifyFlags, PersistedSettings, RelSettings, StopAdjustment, StopAdjustments, StopSafetyFlags,
     StoredExecution, StoredLeg, StoredTrade, SymbolConfig, TimeFlags, ViewFlags,
 };
@@ -577,14 +578,24 @@ fn live_legs(t: &StoredTrade, chains: &OptionChains) -> Option<TradeLegs> {
     any.then_some(legs)
 }
 
+/// What the Dashboard's trade list shows of a trade's value: its live bid and ask to close, or `mark`, the closing price from TWS's
+/// portfolio when its options get no live quotes; and its profit.
+#[derive(Clone, Copy, Default)]
+struct RowValues {
+    bid: Option<Decimal>,
+    ask: Option<Decimal>,
+    mark: Option<Decimal>,
+    profit: Option<Decimal>,
+}
+
 /// Where the log file is, or why it cannot be located; none in tests, which never write into the user's log.
-fn locate_log() -> (Option<PathBuf>, Option<String>) {
+fn locate_log_directory(configured: &str) -> (Option<PathBuf>, Option<String>) {
     if cfg!(test) {
         return (None, None);
     }
-    match log_path() {
+    match log_directory(configured) {
         Ok(path) => (Some(path), None),
-        Err(error) => (None, Some(format!("Cannot locate log file: {error}"))),
+        Err(error) => (None, Some(format!("Cannot locate log directory: {error}"))),
     }
 }
 
@@ -904,8 +915,10 @@ pub struct App {
     /// All stored trades for the Trade Log report (refreshed after an import and on request).
     trade_log: Vec<StoredTrade>,
     log_lines: VecDeque<String>,
-    log_path: Option<PathBuf>,
+    file_log_lines: VecDeque<String>,
+    log_dir: Option<PathBuf>,
     log_error: Option<String>,
+    log_restart_pending: bool,
 
     /// Trades this app opened today - recorded when a template
     /// order fills (stored in `trades.json`); the Dashboard's figures are computed from it.
@@ -918,7 +931,7 @@ pub struct App {
     ui_state: UiState,
 
     settings_tab: SettingsTab,
-    folder_pick: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    folder_pick: Option<settings_page::FolderPick>,
     new_symbol: String,
     new_symbol_required_dtes: String,
     /// The quote window of the symbol being added or edited (points around the underlying; empty = the default of the symbol).
@@ -1145,6 +1158,8 @@ enum MaintainConnectionAction {
     Reconnect { notify: bool },
 }
 
+/// How long after its fill a trade may be missing from the positions TWS reports before it counts as closed.
+const POSITION_REPORT_WAIT: Duration = Duration::from_secs(30);
 const QUOTE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Connected this long without a single price -> the top bar says there is no market data.
 const NO_MARKET_DATA_AFTER: Duration = Duration::from_secs(15);
@@ -1201,6 +1216,7 @@ fn blank_saved_settings() -> PersistedSettings {
         settings_ignore_accounts: String::new(),
         known_accounts: Vec::new(),
         view_flags: ViewFlags { settings_logging_debug: false, settings_clean_logs: false },
+        log_directory: String::new(),
         settings_cleanup_interval: String::new(),
         settings_grid_font: String::new(),
         misc_flags: MiscFlags { settings_mobile_grid: false, estimate_spx_extended_hours: false, daily_backup_enabled: false },
@@ -1322,6 +1338,7 @@ fn default_settings() -> PersistedSettings {
         settings_ignore_accounts: String::new(),
         known_accounts: Vec::new(),
         view_flags: ViewFlags { settings_logging_debug: false, settings_clean_logs: true },
+        log_directory: String::new(),
         settings_cleanup_interval: "90".to_string(),
         settings_grid_font: "14".to_string(),
         misc_flags: MiscFlags { settings_mobile_grid: false, estimate_spx_extended_hours: false, daily_backup_enabled: false },
@@ -1704,7 +1721,7 @@ fn send_counted(sender: &mpsc::Sender<TwsCommand>, command: TwsCommand, unsent: 
 impl App {
     pub fn new(shot: Option<String>, start_page: Option<Page>) -> Self {
         let (tws_sender, tws_receiver) = mpsc::channel();
-        let (log_path, log_error) = locate_log();
+        let (log_dir, log_error) = locate_log_directory("");
         let trading_live = load_trading_mode();
         // Opened before anything reads it, so the log can say whether it was created.
         let database_init = open_database(trading_live);
@@ -1723,6 +1740,7 @@ impl App {
             schedule: ScheduleState::default(),
             conditions: ConditionState::default(),
             page: start_page.unwrap_or(Page::Dashboard),
+            log_restart_pending: shot.is_none(),
             shot,
             frames: 0,
             logos: HashMap::new(),
@@ -1740,7 +1758,8 @@ impl App {
             trade_log: if cfg!(test) { Vec::new() } else { trades_path(trading_live).map(|p| load_trades(&p)).unwrap_or_default() },
             window: WindowFlags { title_bar_colored: false, sidebar_expanded: true, exit_dialog_open: false },
             log_lines: VecDeque::new(),
-            log_path,
+            file_log_lines: VecDeque::new(),
+            log_dir,
             log_error,
 
             link: LinkFlags { trading_live, user_disconnected: false, live_data_requested: false },
@@ -1893,20 +1912,29 @@ impl App {
     /// The settings file of the mode as read at the start or a switch of the mode: one of an older version is taken as far as it
     /// goes, and the log names the settings that took their default or were left out.
     fn apply_loaded_settings(&mut self, loaded: crate::storage::Restored) {
-        if !loaded.exact() {
-            self.log(&format!(
+        let notice = (!loaded.exact()).then(|| {
+            format!(
                 "Settings file of an earlier version: not in it, so at their default: {:?}; unknown, left out: {:?}; unusable, at their default: {:?} - check them and click Save Settings",
                 loaded.missing, loaded.unknown, loaded.unusable
-            ));
-        }
+            )
+        });
         self.apply_settings(loaded.settings);
+        self.update_log_directory();
+        if let Some(notice) = notice {
+            self.log(&notice);
+        }
+    }
+
+    fn update_log_directory(&mut self) {
+        (self.log_dir, self.log_error) = locate_log_directory(&self.settings.log_directory);
     }
 
     fn load_persisted_settings(&mut self, live: bool) {
         match load_settings(live, &default_settings()) {
             Ok(Some(loaded)) => self.apply_loaded_settings(loaded),
-            Ok(None) => {}
+            Ok(None) => self.update_log_directory(),
             Err(error) => {
+                self.update_log_directory();
                 self.settings_problem = Some(error.clone());
                 self.log(&format!("WARNING: {error}"));
             }
@@ -1974,6 +2002,16 @@ impl App {
             return;
         }
         let snapshot = self.current_settings();
+        if snapshot.log_directory != self.settings_saved.log_directory {
+            let today = self.clock.local().date_naive();
+            let result = log_directory(&snapshot.log_directory).and_then(|dir| storage::open_log(&storage::daily_log_path(&dir, today)));
+            if let Err(error) = result {
+                let message = format!("Cannot use log directory: {error}");
+                self.settings_problem = Some(message.clone());
+                self.log(&message);
+                return;
+            }
+        }
         let credential_changed = !snapshot.smtp_password.is_empty() || (!self.settings_saved.smtp_password.is_empty() && snapshot.smtp_password.is_empty());
         let credential_result = if credential_changed { crate::secrets::set_smtp_password(self.link.trading_live, &snapshot.smtp_password) } else { Ok(()) };
         let settings_result = settings_path(self.link.trading_live).and_then(|path| write_settings(&path, &snapshot));
@@ -1986,6 +2024,9 @@ impl App {
                     self.log(&error);
                 } else {
                     self.smtp_secret_problem = None;
+                }
+                if saved_snapshot.log_directory != self.settings_saved.log_directory {
+                    self.update_log_directory();
                 }
                 self.settings_saved = saved_snapshot;
                 self.settings_problem = None;
@@ -2002,19 +2043,53 @@ impl App {
         }
     }
 
-    /// A log line only the Debug level (Settings > Logs) shows: what TWS answered and how each answer was read.
+    /// The Debug setting controls what is displayed. The file receives every message.
     fn debug(&mut self, message: &str) {
+        let now = self.clock.local();
+        self.write_file_message(&now, "DEBUG", message);
         if self.settings.view_flags.settings_logging_debug {
-            self.log(&format!("DEBUG {message}"));
+            let message = message.replace(['\r', '\n'], " ");
+            self.push_log_line(format!("{}  DEBUG {message}", now.format("%d.%m.%Y %H:%M:%S")));
         }
     }
 
+    pub fn log_before_start(&mut self, message: &str) {
+        self.log(message);
+    }
+
     fn log(&mut self, message: &str) {
+        let level = if message.starts_with("WARNING:") { "WARN" } else { "INFO" };
+        self.log_at_level(level, message);
+    }
+
+    fn log_at_level(&mut self, level: &'static str, message: &str) {
+        let now = self.clock.local();
+        self.write_file_message(&now, level, message);
         let message = message.replace(['\r', '\n'], " ");
-        let line = format!("{}  {}", self.clock.local().format("%d-%m-%Y %H:%M:%S"), message);
-        if let Some(path) = &self.log_path {
-            self.log_error = append_log(path, &line).err().map(|error| format!("Cannot write log file: {error}"));
+        self.push_log_line(format!("{}  {message}", now.format("%d.%m.%Y %H:%M:%S")));
+    }
+
+    fn write_file_message(&mut self, now: &chrono::DateTime<chrono::Local>, level: &'static str, message: &str) {
+        let line = format!("{}  {level} {message}", now.format("%d.%m.%Y %H:%M:%S"));
+        if let Some(dir) = &self.log_dir {
+            let path = storage::daily_log_path(dir, now.date_naive());
+            let result = if self.log_restart_pending {
+                append_log(&path, &format!("------------ Restart: {} ------------\n{line}", now.format("%H:%M:%S")))
+            } else {
+                append_log(&path, &line)
+            };
+            self.log_error = result.err().map(|error| format!("Cannot write log file: {error}"));
+            if self.log_error.is_none() {
+                self.log_restart_pending = false;
+            }
         }
+        self.file_log_lines.push_back(line);
+        if self.file_log_lines.len() > 1000 {
+            self.file_log_lines.pop_front();
+        }
+    }
+
+    fn push_log_line(&mut self, line: String) {
         self.log_lines.push_back(line);
         self.ui_state.log_view = None;
         if self.log_lines.len() > 1000 {
@@ -2436,6 +2511,54 @@ impl App {
         self.session.managed_accounts = kept;
     }
 
+    fn log_broker_message(&mut self, message: &str) {
+        // TWS logs an unavailable market data subscription with code 10168 and the request ID.
+        let Some(request) = message.strip_prefix("TWS 10168 (reqId ") else {
+            self.log(message);
+            return;
+        };
+        let context = request
+            .split_once("): ")
+            .and_then(|(id, _)| id.parse().ok())
+            .and_then(|id| self.market_data_log_context(id))
+            .unwrap_or_else(|| self.tr("Instrument not identified", "Instrument nicht zugeordnet").to_owned());
+        self.log_at_level("WARN", &format!("{message} [{context}]"));
+    }
+
+    fn market_data_log_context(&self, req_id: i32) -> Option<String> {
+        if let Some(underlying) = self.chains.underlyings.iter().find(|row| row.req_id == req_id) {
+            let contract = underlying_contract(&underlying.symbol);
+            let kind = if contract.sec_type == "IND" { self.tr("index quote", "Indexkurs") } else { self.tr("underlying quote", "Basiswertkurs") };
+            return Some(format!("{} {kind}, {}", underlying.symbol, contract.exchange));
+        }
+        if let Some(quote) = self.quotes.iter().find(|row| row.req_id == req_id) {
+            return Some(format!("{} {}", quote.label, self.tr("quote", "Kurs")));
+        }
+        if let Some(option) = self.chains.contracts.iter().find(|option| option.req_id == Some(req_id)) {
+            return Some(format!(
+                "{} {} {} {} {}",
+                option.symbol,
+                format_date(&option.expiry),
+                option.strike,
+                option.right,
+                self.tr("option quote", "Optionskurs"),
+            ));
+        }
+        if self.instant.quote_req_id == Some(req_id) {
+            let option = self.instant_option_contract()?;
+            return Some(format!(
+                "{} {} {} {} {}",
+                option.symbol,
+                format_date(&option.last_trade_date_or_contract_month),
+                option.strike,
+                option.right,
+                self.tr("option quote", "Optionskurs"),
+            ));
+        }
+        let (_, symbol, expiry) = self.chains.pending_lookups.iter().find(|(id, _, _)| *id == req_id)?;
+        Some(format!("{symbol} {} {}", format_date(expiry), self.tr("option chain lookup", "Optionskettenabfrage")))
+    }
+
     fn poll_tws(&mut self) {
         // Looked up once per poll, and only when a price tick needs it.
         let mut market_open: Option<bool> = None;
@@ -2449,7 +2572,7 @@ impl App {
                     {
                         self.ui_state.mail_status = Some(message.clone());
                     }
-                    self.log(&message);
+                    self.log_broker_message(&message);
                 }
                 TwsEvent::ManagedAccounts(accounts) => self.apply_managed_accounts(accounts),
                 TwsEvent::Connected { server_version } => self.on_tws_connected(server_version),
@@ -2478,6 +2601,7 @@ impl App {
                     self.request_open_orders();
                 }
                 TwsEvent::OpenOrder { order_id, details } => {
+                    self.keep_order_ids_above(order_id);
                     let role = self.order_role(order_id);
                     self.debug(&format!("TWS open order {order_id} - {role}"));
                     if let Some(info) = details {
@@ -2509,7 +2633,7 @@ impl App {
                 TwsEvent::OtherClientOrderStatus { order_id, client_id, perm_id, status } => {
                     self.on_other_client_order_status(order_id, client_id, perm_id, &status);
                 }
-                TwsEvent::NextOrderId(id) => self.next_order_id = Some(id),
+                TwsEvent::NextOrderId(id) => self.on_next_order_id(id),
                 TwsEvent::MarketDataAck { ticker_id } => {
                     if let Some(row) = self.quotes.iter_mut().find(|row| row.req_id == ticker_id) {
                         row.acknowledged = true;
@@ -2714,6 +2838,7 @@ impl App {
 
     /// The status of an order: the template orders, the exit orders and the log.
     fn on_order_status(&mut self, order_id: i32, status: String, filled: f64, remaining: f64, avg_fill_price: f64) {
+        self.keep_order_ids_above(order_id);
         let role = self.order_role(order_id);
         self.debug(&format!("TWS orderStatus {order_id}: {status}, filled {filled}, remaining {remaining}, average price {avg_fill_price} - {role}"));
         self.on_template_order_status(order_id, &status, filled, remaining, avg_fill_price);
@@ -2741,12 +2866,16 @@ impl App {
             self.instant.option_params_status = format!("TWS {code}: {message}");
         }
         self.chains.lookup_finished(req_id);
+        let unaccepted = code == order_ids::DUPLICATE_ORDER_ID && !self.is_known_working_order(req_id);
         self.report_order_error(req_id, code, message);
         self.retry_rejected_stop_limit(req_id, message);
         self.on_exit_change_error(req_id, code, message);
         // An error about the order just sent (TWS uses the order id as the id).
         if self.instant.last_order_id == Some(req_id) {
             self.instant.last_order_status = Some(format!("TWS {code}: {message}"));
+        }
+        if unaccepted {
+            self.on_duplicate_order_id(req_id, message);
         }
         if self.on_estimate_quote_error(req_id, code, message) {
             // Only the SPX estimate is affected; the other prices are fine.
@@ -2778,7 +2907,8 @@ impl App {
     /// The contract lookup `req_id` is complete.
     fn on_contract_details_end(&mut self, req_id: i32) {
         if self.chains.lookup_finished(req_id) {
-            self.log(&format!("Option chain lookup reqId {req_id} complete: {} contracts loaded", self.chains.contracts.len()));
+            let contracts = self.chains.contracts.len();
+            self.log(&format!("Option chain lookup reqId {req_id} complete: {contracts} contracts loaded"));
         }
         if self.instant.contract_details_req_id == Some(req_id) {
             self.instant.contract_details_req_id = None;
@@ -2909,7 +3039,13 @@ impl App {
     fn position_gone(&self, trade: &StoredTrade) -> bool {
         // Before TWS has reported its positions once (just connected, or a test that never sends any), an empty `self.positions`
         // is not evidence of anything: nothing is "gone" yet, it simply has not been heard from (`coding_guideline.md` section 0).
-        self.loaded.positions_loaded && crate::reconcile::position_gone(trade, &self.positions)
+        self.loaded.positions_loaded && !self.just_opened(trade) && crate::reconcile::position_gone(trade, &self.positions)
+    }
+
+    /// `trade` was filled less than `POSITION_REPORT_WAIT` ago: TWS reports the fill before the positions it leads to.
+    fn just_opened(&self, trade: &StoredTrade) -> bool {
+        let wait = chrono::Duration::from_std(POSITION_REPORT_WAIT).unwrap_or_default();
+        chrono::NaiveDateTime::parse_from_str(&trade.opened, "%d-%m-%Y %H:%M:%S").is_ok_and(|opened| (self.clock.local().naive_local() - opened).abs() < wait)
     }
 
     fn next_request_id(&mut self) -> i32 {
@@ -3243,22 +3379,24 @@ impl App {
             })
             .map(|(index, t)| {
                 let price_open: Option<Decimal> = (!t.entry_unknown).then_some(t.price_open);
-                let (bid, ask, profit) = if t.is_open() && self.position_gone(t) {
+                let values = if t.is_open() && self.position_gone(t) {
                     // TWS has no position left for it: a live quote would value legs that are not held any more.
-                    (None, None, None)
+                    RowValues::default()
                 } else if t.is_open() {
-                    match (live_legs(t, &self.chains), price_open) {
-                        (Some(legs), Some(open)) => (
-                            legs.current_bid(&t.trade_type),
-                            legs.current_ask(&t.trade_type),
-                            legs.current_profit(&t.trade_type, open, t.remaining_qty(), t.multiplier).and_then(|now| now.checked_add(t.realized_profit(open)?)),
-                        ),
-                        _ => (None, None, None),
-                    }
+                    self.open_row_values(t, price_open)
                 } else {
                     let close = t.price_close;
-                    (None, None, price_open.zip(close).and_then(|(o, c)| profit_loss(o, c, t.qty, t.multiplier)))
+                    RowValues { profit: price_open.zip(close).and_then(|(o, c)| profit_loss(o, c, t.qty, t.multiplier)), ..RowValues::default() }
                 };
+                let RowValues { bid, ask, mark, profit } = values;
+                let mid = bid.zip(ask).and_then(|(bid, ask)| bid.checked_add(ask)).map(|sum| sum / Decimal::TWO).or(mark);
+                let value_note = mark.is_some().then(|| {
+                    self.tr(
+                        "No live quotes for this trade (no market data subscription): Mid and P/L are TWS portfolio prices, updated about every 3 minutes.",
+                        "Keine Live-Kurse für diesen Trade (kein Marktdaten-Abo): Mid und G/V sind Portfolio-Preise der TWS, etwa alle 3 Minuten aktualisiert.",
+                    )
+                    .to_string()
+                });
                 let profit_color = match profit {
                     Some(p) if p > Decimal::ZERO => STATUS_OK,
                     Some(p) if p < Decimal::ZERO => STATUS_ERROR,
@@ -3288,13 +3426,36 @@ impl App {
                     }),
                     target: money(t.target_now()),
                     bid: money(bid),
-                    mid: money(bid.zip(ask).and_then(|(bid, ask)| bid.checked_add(ask)).map(|sum| sum / Decimal::TWO)),
+                    mid: money(mid),
                     ask: money(ask),
-                    profit: profit.map_or_else(|| "-".to_string(), display_currency),
+                    profit: profit.map_or_else(|| "-".to_string(), |p| crate::trade_summary::display_amount(p, crate::trade_summary::currency_of(&t.symbol))),
                     profit_color,
+                    value_note,
                 }
             })
             .collect()
+    }
+
+    /// Bid, ask and profit of an open trade at its options' live quotes. A trade whose options get none (TWS sends no market data
+    /// without a subscription) is valued at the prices of TWS's portfolio instead: `mark` and the profit, no bid or ask.
+    fn open_row_values(&self, t: &StoredTrade, price_open: Option<Decimal>) -> RowValues {
+        let Some(open) = price_open else { return RowValues::default() };
+        let profit_at = |legs: &crate::trade_live::TradeLegs| {
+            legs.current_profit(&t.trade_type, open, t.remaining_qty(), t.multiplier).and_then(|now| now.checked_add(t.realized_profit(open)?))
+        };
+        if let Some(legs) = live_legs(t, &self.chains) {
+            let values = RowValues { bid: legs.current_bid(&t.trade_type), ask: legs.current_ask(&t.trade_type), mark: None, profit: profit_at(&legs) };
+            if values.bid.is_some() || values.ask.is_some() || values.profit.is_some() {
+                return values;
+            }
+        }
+        match self.portfolio_legs(t) {
+            Some(legs) => match profit_at(&legs) {
+                Some(profit) => RowValues { mark: legs.current_ask(&t.trade_type), profit: Some(profit), ..RowValues::default() },
+                None => RowValues::default(),
+            },
+            None => RowValues::default(),
+        }
     }
 
     /// Brings today's trades up to date, every second: settles those whose expiration has closed,
@@ -3325,9 +3486,8 @@ impl App {
     /// execution, then its chain, each time this runs, until one of them has it. Without this, `position_gone` never finds a position
     /// for leg 0 and the trade is reported closed forever.
     fn backfill_leg_con_ids(&mut self) {
-        let needs_fix = |t: &StoredTrade| {
-            t.is_open() && [&t.short_put, &t.long_put, &t.short_call, &t.long_call].into_iter().flatten().any(|leg| leg.con_id == 0)
-        };
+        let needs_fix =
+            |t: &StoredTrade| t.is_open() && [&t.short_put, &t.long_put, &t.short_call, &t.long_call].into_iter().flatten().any(|leg| leg.con_id == 0);
         if !self.trades_stored.iter().any(needs_fix) {
             return;
         }
@@ -3339,9 +3499,7 @@ impl App {
             }
             let mut updated = trade.clone();
             let mut changed = false;
-            for (leg, right) in
-                [(&mut updated.short_put, "P"), (&mut updated.long_put, "P"), (&mut updated.short_call, "C"), (&mut updated.long_call, "C")]
-            {
+            for (leg, right) in [(&mut updated.short_put, "P"), (&mut updated.long_put, "P"), (&mut updated.short_call, "C"), (&mut updated.long_call, "C")] {
                 let Some(leg) = leg else { continue };
                 if leg.con_id != 0 {
                     continue;
@@ -3396,8 +3554,12 @@ impl App {
             if self.position_gone(trade) {
                 if !self.position_gone_warned.contains(&trade.key()) {
                     let wanted: Vec<i32> = trade_exit::close_legs(trade).iter().map(|l| l.con_id).collect();
-                    let same_account: Vec<(String, f64)> =
-                        self.positions.iter().filter(|p| p.account == trade.account && p.security_type == "OPT").map(|p| (p.contract_id.clone(), p.quantity)).collect();
+                    let same_account: Vec<(String, f64)> = self
+                        .positions
+                        .iter()
+                        .filter(|p| p.account == trade.account && p.security_type == "OPT")
+                        .map(|p| (p.contract_id.clone(), p.quantity))
+                        .collect();
                     diagnostics.push(format!(
                         "DIAG position_gone for {} (account {:?}): wanted con_ids {wanted:?}, TWS option positions on this account: {same_account:?}",
                         trade.label(),
@@ -3719,9 +3881,14 @@ impl App {
     /// The small curve of the SPX day in the top bar with its change against the prior close as a chip; nothing while the market is closed or until
     /// there are two points. The reference of the change is the prior close, else the first point of the curve.
     fn spx_day_curve(&self, ui: &mut egui::Ui, spx: &QuoteRow, last: f64) {
-        let curve: Vec<f64> = spx.curve.iter().map(|(_, close)| *close).collect();
+        let mut curve: Vec<f64> = spx.curve.iter().map(|(_, close)| *close).collect();
         if curve.len() < 2 || !self.market_is_open() {
             return;
+        }
+        // The minute bars end with the last completed minute; the live price ends the curve, so its colour and dot agree with the
+        // change chip next to it.
+        if last.is_finite() && last > 0.0 {
+            curve.push(last);
         }
         let base = spx.reference_close().or_else(|| curve.first().copied());
         let (high, low) = curve.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(high, low), value| (high.max(*value), low.min(*value)));

@@ -69,6 +69,13 @@ pub const OUT_REQ_CONTRACT_DETAILS: i32 = 9;
 /// `IBApi.OutgoingMessages` id: req historical data.
 pub const OUT_REQ_HISTORICAL_DATA: i32 = 20;
 
+/// `IBApi.OutgoingMessages` id: request the next valid order id (`reqIds`): version, then a count that TWS ignores.
+pub const OUT_REQ_IDS: i32 = 8;
+
+/// `IBApi.IncomingMessage` id: the next valid order id (`nextValidId`): version, then the id. Sent once at the start of a session and
+/// as the answer to `reqIds`.
+pub const IN_NEXT_VALID_ID: i32 = 9;
+
 /// `IBApi.OutgoingMessages` id: request the current time of TWS (`reqCurrentTime`, plain fields up to server version 212).
 pub const OUT_REQ_CURRENT_TIME: i32 = 49;
 

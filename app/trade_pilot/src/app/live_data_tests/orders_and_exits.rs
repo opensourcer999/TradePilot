@@ -632,7 +632,7 @@ fn the_app_reads_its_time_from_its_clock() {
     app.refresh_trades(app.clock.instant(), true);
     assert_eq!(cancelled_orders(&drain(&commands)), [11]);
     // The log is stamped with the clock's time, in the computer's time zone.
-    let stamp = app.clock.local().format("%d-%m-%Y %H:%M").to_string();
+    let stamp = app.clock.local().format("%d.%m.%Y %H:%M").to_string();
     assert!(app.log_lines.iter().any(|l| l.starts_with(&stamp) && l.contains("Cancel 11")), "{stamp} / {:?}", app.log_lines);
 }
 

@@ -35,6 +35,7 @@ mod schedule_form;
 mod schedule_run;
 mod secrets;
 mod settings_help;
+mod single_instance;
 mod storage;
 mod templates;
 #[cfg(test)]
@@ -100,6 +101,15 @@ fn main() -> eframe::Result<()> {
     let window_height = args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|value| value.parse::<f32>().ok()).unwrap_or(800.0);
     // The window's title bar names the version after the app.
     let title = format!("TradePilot {}", app::APP_VERSION);
+    // A screenshot run makes no connection and may run beside the app.
+    let (_instance, lock_problem) = if shot.is_none() {
+        match only_instance(&title) {
+            Some(claim) => claim,
+            None => return Ok(()),
+        }
+    } else {
+        (None, None)
+    };
     // The dashboard's credit-trades card + two gauges are fixed-pixel widgets (250 + 24 + 200 +
     // 12 + 200 = 686px) inside a 320px fixed sidebar and a 20px CentralPanel margin on each side;
     // below ~1100px window width that row has nowhere to shrink and overflows the window, as
@@ -140,6 +150,9 @@ fn main() -> eframe::Result<()> {
                 style.visuals.override_text_color = Some(text_primary());
             });
             let mut app = App::new(shot, start_page);
+            if let Some(reason) = &lock_problem {
+                app.log_before_start(&format!("WARNING: a second TradePilot could start on this computer: {reason}"));
+            }
             if let Some(tab) = &reports_tab {
                 app.preview_reports_tab(tab);
             }
@@ -161,6 +174,28 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app))
         }),
     )
+}
+
+/// Makes this the only running `TradePilot`: the lock to keep for the whole run, or why there is none (the app then starts anyway).
+/// `None` when another instance runs: it is pointed at (its window titled `title` comes to the front) and this one must end.
+fn only_instance(title: &str) -> Option<(Option<single_instance::InstanceLock>, Option<String>)> {
+    let dir = match storage::app_data_dir() {
+        Ok(dir) => dir,
+        Err(error) => return Some((None, Some(format!("the data folder for the lock file is not known: {error}")))),
+    };
+    match single_instance::claim(&dir.join("tradepilot.lock")) {
+        single_instance::Claim::Acquired(lock) => Some((Some(lock), None)),
+        single_instance::Claim::Unavailable(reason) => Some((None, Some(reason))),
+        single_instance::Claim::Taken => {
+            // The settings with the language are not read yet, so both languages are shown.
+            winui::show_running_instance(
+                title,
+                "TradePilot",
+                "TradePilot is already running. / TradePilot läuft bereits.\n\nThe open window is brought to the front. / Das geöffnete Fenster wird in den Vordergrund geholt.",
+            );
+            None
+        }
+    }
 }
 
 /// egui's default fonts, with Segoe UI (Windows' interface font) in front when it is installed:

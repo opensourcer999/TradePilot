@@ -161,6 +161,21 @@ fn an_order_that_ends_without_a_fill_sends_the_run_back_to_waiting_and_it_enters
 }
 
 #[test]
+fn an_entry_refused_as_a_duplicate_id_does_not_block_the_run() {
+    let (mut app, commands) = app_with_a_schedule(5);
+    run_the_schedules(&mut app, 5);
+    assert_eq!(placed_quantities(&drain(&commands)).len(), 1);
+    // TWS sends no order status after the error.
+    app.tws_sender.send(TwsEvent::RequestError { req_id: 10, code: 103, message: "Duplicate order id".into() }).unwrap();
+    app.tws_sender.send(TwsEvent::NextOrderId(4298)).unwrap();
+    app.poll_tws();
+    assert_eq!(app.schedule.runs[0].status, RunStatus::Waiting);
+    run_the_schedules(&mut app, 20);
+    let second = drain(&commands);
+    assert!(second.iter().any(|c| matches!(c, TwsCommand::PlaceOrder { order_id: 4298, .. })), "the next attempt of the run has a valid id");
+}
+
+#[test]
 fn only_one_run_is_entered_at_a_time_and_a_linked_schedule_waits_for_the_one_it_is_linked_to() {
     let (mut app, commands) = app_with_a_schedule(5);
     app.schedule.list.push(Schedule { linked_schedule_id: 1, ..a_schedule(2) });

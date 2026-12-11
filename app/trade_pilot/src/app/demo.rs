@@ -98,8 +98,9 @@ impl App {
             return;
         }
         self.clock = Box::new(crate::clock::ShiftedClock::from_new_york(demo_moment()));
-        self.log_path = None;
+        self.log_dir = None;
         self.log_lines.clear();
+        self.file_log_lines.clear();
         let mut settings = default_settings();
         settings.lang = Lang::En;
         self.apply_settings(settings);

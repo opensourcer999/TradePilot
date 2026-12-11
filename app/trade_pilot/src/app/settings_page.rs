@@ -3,11 +3,22 @@
 
 use super::{
     data_table_rows, framed_card, list_backups, muted_text, nav_item, next_selection, placeholder_color, section_header, setting_row, storage, symbol_combo,
-    text_primary, time_picker, toggle_switch, ui_mode_name, white_card, write_backup, App, Color32, Duration, Lang, PathBuf, PersistedSettings, RichText,
-    SettingsTab, SymbolConfig, TableCell, TableColumn, ACCENT_BLUE, MAINTAIN_CONNECTION_OPTIONS, ORANGE_WARN, STATUS_ERROR, STATUS_OK,
+    text_primary, time_picker, toggle_switch, ui_mode_name, white_card, write_backup, App, Color32, Lang, PathBuf, PersistedSettings, RichText, SettingsTab,
+    SymbolConfig, TableCell, TableColumn, ACCENT_BLUE, MAINTAIN_CONNECTION_OPTIONS, ORANGE_WARN, STATUS_ERROR, STATUS_OK,
 };
 use crate::storage::AlertKind;
 use eframe::egui;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+enum FolderTarget {
+    Data,
+    Logs { live: bool },
+}
+
+pub(super) struct FolderPick {
+    target: FolderTarget,
+    receiver: Receiver<Option<PathBuf>>,
+}
 
 /// The switch of each warning reason on Settings > Notifications > Alerts: its title in English and German.
 const ALERT_ROWS: [(AlertKind, &str, &str); 12] = [
@@ -49,6 +60,7 @@ impl App {
     }
 
     pub(super) fn settings_page(&mut self, ui: &mut egui::Ui) {
+        self.poll_folder_pick();
         // The bar with the save button sits at the bottom, the navigation at the left; the chosen section fills the rest.
         // The status bar and the navigation each sit in a metal frame, like the rest of the page.
         egui::TopBottomPanel::bottom("settings_status_bar")
@@ -387,10 +399,63 @@ impl App {
         });
     }
 
+    fn open_folder_picker(&mut self, ui: &egui::Ui, target: FolderTarget, start: Option<PathBuf>, title: &'static str) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ctx = ui.ctx().clone();
+        // Keep the dialog wait off the app loop. The backend handles platform-specific UI dispatch.
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title(title);
+            if let Some(dir) = start.filter(|dir| dir.is_dir()) {
+                dialog = dialog.set_directory(dir);
+            }
+            let _ = sender.send(dialog.pick_folder());
+            ctx.request_repaint();
+        });
+        self.folder_pick = Some(FolderPick { target, receiver });
+    }
+
+    fn poll_folder_pick(&mut self) {
+        let Some(pick) = &self.folder_pick else { return };
+        let chosen = match pick.receiver.try_recv() {
+            Ok(chosen) => chosen,
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => return,
+        };
+        let Some(pick) = self.folder_pick.take() else { return };
+        let Some(path) = chosen else { return };
+        let Some(folder) = path.to_str() else {
+            let message = self.tr("This folder path cannot be stored as text.", "Dieser Ordnerpfad kann nicht als Text gespeichert werden.").to_string();
+            match pick.target {
+                FolderTarget::Data => self.storage_form.dir_status = Some(message),
+                FolderTarget::Logs { live } if live == self.link.trading_live => self.settings_problem = Some(message),
+                FolderTarget::Logs { .. } => {}
+            }
+            return;
+        };
+        match pick.target {
+            FolderTarget::Data => folder.clone_into(&mut self.storage_form.dir_input),
+            FolderTarget::Logs { live } if live == self.link.trading_live => folder.clone_into(&mut self.settings.log_directory),
+            FolderTarget::Logs { .. } => {}
+        }
+    }
+
     /// The Logs group: logging level, clearing and the cleanup of old log files.
     fn logs_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Logs", "Protokolle"));
+            let hint = self.tr("Blank uses the default log folder", "Leer verwendet den Standardordner");
+            setting_row(ui, self.tr("Log folder", "Protokollordner"), hint, |ui| {
+                let button = crate::widgets::MetalButton::new(self.tr("Choose folder...", "Ordner wählen..."));
+                if ui.add_enabled(self.folder_pick.is_none(), button).clicked() {
+                    let start = storage::log_directory(&self.settings.log_directory).ok().filter(|dir| dir.is_dir()).or_else(|| storage::app_data_dir().ok());
+                    let target = FolderTarget::Logs { live: self.link.trading_live };
+                    self.open_folder_picker(ui, target, start, self.tr("Choose log folder", "Protokollordner auswählen"));
+                }
+                crate::widgets::metal_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.settings.log_directory).desired_width(ui.available_width().clamp(0.0, 230.0)),
+                );
+            });
             let (info, debug) = (self.tr("Info", "Info"), self.tr("Debug (also what TWS answered)", "Debug (auch die Antworten der TWS)"));
             setting_row(ui, self.tr("Logging Level", "Protokollierungsstufe"), "", |ui| {
                 let debug_on = &mut self.settings.view_flags.settings_logging_debug;
@@ -472,19 +537,6 @@ impl App {
         if let Some(reason) = location.as_ref().and_then(|l| l.fallback.clone()) {
             ui.colored_label(ORANGE_WARN, reason);
         }
-        // The folder dialog runs on its own thread: take its answer when it is there.
-        if let Some(receiver) = &self.folder_pick {
-            match receiver.try_recv() {
-                Ok(chosen) => {
-                    if let Some(folder) = chosen {
-                        self.storage_form.dir_input = folder;
-                    }
-                    self.folder_pick = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint_after(Duration::from_millis(200)),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.folder_pick = None,
-            }
-        }
         if self.storage_form.dir_input.is_empty() && self.folder_pick.is_none() && self.storage_form.dir_status.is_none() {
             self.storage_form.dir_input.clone_from(&in_use);
         }
@@ -494,7 +546,8 @@ impl App {
             crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.storage_form.dir_input).desired_width(380.0));
             let picking = self.folder_pick.is_some();
             if ui.add_enabled(!picking, crate::widgets::MetalButton::new(self.tr("Choose folder...", "Ordner wählen..."))).clicked() {
-                self.folder_pick = Some(storage::pick_folder(&self.storage_form.dir_input));
+                let start = PathBuf::from(self.storage_form.dir_input.trim());
+                self.open_folder_picker(ui, FolderTarget::Data, Some(start), self.tr("Choose data folder", "Datenordner auswählen"));
             }
         });
         let copy_label = self.tr("Copy the current data into the new folder", "Aktuelle Daten in den neuen Ordner kopieren");

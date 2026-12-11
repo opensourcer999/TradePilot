@@ -14,12 +14,113 @@ fn the_text_of_the_logs_page_is_built_again_only_after_a_new_line() {
 }
 
 #[test]
-fn the_log_can_be_cleared() {
+fn log_messages_go_to_the_file_for_their_local_day() {
     let (mut app, _commands) = connected_app();
+    let folder = crate::test_support::TempDir::new("daily-app-log");
+    app.log_dir = Some(folder.join("configured"));
+    let first_day = app.clock.local().date_naive();
+    app.log("first message");
+    app.log("second message");
+
+    let next_day = first_day.succ_opt().unwrap();
+    let next_time = chrono::NaiveDate::from_ymd_opt(2026, 11, 17).unwrap().and_hms_opt(11, 0, 0).unwrap();
+    app.clock = Box::new(crate::clock::TestClock::at_new_york(next_time));
+    assert_eq!(app.clock.local().date_naive(), next_day);
+    app.log("third message");
+
+    let dir = folder.join("configured");
+    let first = std::fs::read_to_string(dir.join(format!("TradePilot-{}.log", first_day.format("%d-%m-%Y")))).unwrap();
+    let second = std::fs::read_to_string(dir.join(format!("TradePilot-{}.log", next_day.format("%d-%m-%Y")))).unwrap();
+    assert_eq!(first.lines().count(), 2);
+    assert!(first.starts_with(&first_day.format("%d.%m.%Y ").to_string()));
+    assert!(first.contains("first message"));
+    assert!(first.contains("second message"));
+    assert_eq!(second.lines().count(), 1);
+    assert!(second.contains("third message"));
+}
+
+#[test]
+fn log_files_include_complete_text_at_all_display_levels() {
+    let (mut app, _commands) = connected_app();
+    let folder = crate::test_support::TempDir::new("complete-app-log");
+    app.log_dir = Some(folder.to_path_buf());
+    app.file_log_lines.clear();
+
+    let detail = r"account TEST-123, C:\Users\Example\trades";
+    for debug in [false, true] {
+        app.settings.view_flags.settings_logging_debug = debug;
+        app.log_lines.clear();
+        app.log(detail);
+        app.debug(detail);
+        assert_eq!(app.log_lines.iter().any(|line| line.contains("  DEBUG ")), debug);
+        app.log(&format!("WARNING: {detail}"));
+    }
+
+    let path = crate::storage::daily_log_path(&folder, app.clock.local().date_naive());
+    let saved = std::fs::read_to_string(path).unwrap();
+    assert_eq!(saved.lines().collect::<Vec<_>>(), app.file_log_lines.iter().map(String::as_str).collect::<Vec<_>>());
+    assert_eq!(saved.lines().count(), 6);
+    for level in ["INFO ", "WARN WARNING: ", "DEBUG "] {
+        let suffix = format!("  {level}{detail}");
+        assert_eq!(saved.lines().filter(|line| line.ends_with(&suffix)).count(), 2);
+    }
+}
+
+#[test]
+fn broker_log_entries_preserve_raw_payload_and_line_breaks() {
+    let (mut app, _commands) = connected_app();
+    let folder = crate::test_support::TempDir::new("broker-log");
+    app.log_dir = Some(folder.to_path_buf());
+    app.settings.lang = Lang::De;
+    app.chains.pending_lookups.push((5007, "SPX".into(), "20261210".into()));
+    app.chains.underlyings.push(Underlying { symbol: "DAX".into(), req_id: 5008, price: None, price_at: None, chain_requested: false });
+    let warning = "TWS 10168 (reqId 5008): Requested market data is not subscribed. Delayed market data is not enabled";
+    let raw = "TWS raw updatePortfolio message: example portfolio payload\nsecond line";
+    app.tws_sender.send(TwsEvent::Log(warning.into())).unwrap();
+    app.tws_sender.send(TwsEvent::Log(raw.into())).unwrap();
+    app.poll_tws();
+
+    let saved = std::fs::read_to_string(crate::storage::daily_log_path(&folder, app.clock.local().date_naive())).unwrap();
+    assert!(saved.contains(&format!("WARN {warning} [DAX Indexkurs, EUREX]")));
+    assert!(saved.contains(&format!("INFO {raw}")));
+}
+
+#[test]
+fn clearing_the_log_view_preserves_the_file_and_export_history() {
+    let (mut app, _commands) = connected_app();
+    let folder = crate::test_support::TempDir::new("clear-log-view");
+    app.log_dir = Some(folder.to_path_buf());
     app.log("something happened");
-    assert!(!app.log_lines.is_empty());
+    let path = crate::storage::daily_log_path(&folder, app.clock.local().date_naive());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    let exported = app.file_log_lines.clone();
+
     app.clear_logs();
+
     assert!(app.log_lines.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(app.file_log_lines, exported);
+}
+
+#[test]
+fn the_first_log_message_after_start_appends_one_restart_marker() {
+    let (mut app, _commands) = connected_app();
+    let folder = crate::test_support::TempDir::new("restart-log");
+    app.log_dir = Some(folder.to_path_buf());
+    app.log("previous run");
+    app.log_restart_pending = true;
+    app.log("first message after restart");
+    app.log("second message after restart");
+
+    let path = crate::storage::daily_log_path(&folder, app.clock.local().date_naive());
+    let saved = std::fs::read_to_string(path).unwrap();
+    let lines: Vec<_> = saved.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert!(lines[0].ends_with("INFO previous run"));
+    assert_eq!(lines[1], format!("------------ Restart: {} ------------", app.clock.local().format("%H:%M:%S")));
+    assert!(app.log_lines.iter().all(|line| !line.contains("Restart:")));
+    assert!(lines[2].ends_with("INFO first message after restart"));
+    assert!(lines[3].ends_with("INFO second message after restart"));
 }
 
 #[test]

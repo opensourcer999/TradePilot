@@ -1,4 +1,4 @@
-//! The jobs of `App` that run once a day on this computer: cleaning up old log lines and files, and the daily backup of the settings.
+//! The jobs of `App` that run once a day on this computer: cleaning up old log files, and the daily backup of the settings.
 
 use super::App;
 use crate::storage;
@@ -26,19 +26,18 @@ impl App {
         self.daily_backup(today);
     }
 
-    /// Settings > Logs > "Clean up old log files": removes the log lines older than the interval, and the other files of the log folder
-    /// that were last changed before it.
+    /// Settings > Logs > "Clean up old log files": removes expired daily logs.
     fn clean_up_logs(&mut self, today: chrono::NaiveDate) {
         if !self.settings.view_flags.settings_clean_logs {
             return;
         }
-        let Some(path) = self.log_path.clone() else { return };
+        let Some(dir) = &self.log_dir else { return };
         let days = log_days(&self.settings.settings_cleanup_interval);
         let Some(keep_from) = today.checked_sub_days(chrono::Days::new(u64::from(days))) else { return };
-        match storage::prune_logs(&path, keep_from) {
-            Ok((0, 0)) => {}
-            Ok((lines, files)) => self.log(&format!("Log cleanup: {lines} line(s) and {files} file(s) older than {days} days removed")),
-            Err(error) => self.log(&format!("WARNING: the old log lines could not be removed: {error}")),
+        match storage::prune_logs(dir, keep_from) {
+            Ok(0) => {}
+            Ok(files) => self.log(&format!("Log cleanup: {files} file(s) older than {days} days removed")),
+            Err(error) => self.log(&format!("WARNING: the old log files could not be removed: {error}")),
         }
     }
 
