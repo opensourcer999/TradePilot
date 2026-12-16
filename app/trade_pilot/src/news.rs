@@ -2,7 +2,7 @@
 //! background threads (`load`), read with a small parser that knows only what an RSS 2.0 feed needs (`parse_feed`), and the newest items
 //! are kept (`latest`). Translating them into the language of the screens is done piece by piece on demand (`translate_text`).
 
-use crate::http_error::error_text;
+use crate::http_error::{client, error_text};
 use chrono::{DateTime, Utc};
 use std::io::Read;
 use std::time::Duration;
@@ -25,13 +25,16 @@ pub enum Region {
 }
 
 impl Region {
-    /// The short mark shown in the table.
+    /// Every region, in the order of the settings.
+    pub const ALL: [Region; 3] = [Region::De, Region::Uk, Region::Us];
+
+    /// The short mark shown in the table, the country code; it is also the name a region is kept under in the settings.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Region::Us => "US",
             Region::De => "DE",
-            Region::Uk => "UK",
+            Region::Uk => "GB",
         }
     }
 
@@ -59,10 +62,10 @@ const FEEDS: [(&str, &str, Region, Format); 4] = [
     ("BBC", "https://feeds.bbci.co.uk/news/business/rss.xml", Region::Uk, Format::Rss),
 ];
 
-/// The names of the sources, for the line under the title.
+/// The names of the sources of `regions`, for the line under the title.
 #[must_use]
-pub fn source_names() -> String {
-    FEEDS.iter().map(|(name, ..)| *name).collect::<Vec<_>>().join(", ")
+pub fn source_names(regions: &[Region]) -> String {
+    FEEDS.iter().filter(|(_, _, region, _)| regions.contains(region)).map(|(name, ..)| *name).collect::<Vec<_>>().join(", ")
 }
 
 /// One news item.
@@ -114,12 +117,16 @@ pub struct Loaded {
     pub failed_sources: Vec<String>,
 }
 
-/// Loads every feed and keeps the newest items (US first).
+/// Loads the feeds of `regions` and keeps the newest items (US first).
 /// The error is the reason in words, when no feed could be read at all.
-pub fn load() -> Result<Loaded, String> {
+pub fn load(regions: &[Region]) -> Result<Loaded, String> {
     // All sources at once: a slow one costs its own timeout, not the sum of all of them.
     let answers: Vec<(&str, Result<Vec<NewsItem>, String>)> = std::thread::scope(|scope| {
-        let running: Vec<_> = FEEDS.iter().map(|&(name, url, region, format)| (name, scope.spawn(move || fetch(url, region, format)))).collect();
+        let running: Vec<_> = FEEDS
+            .iter()
+            .filter(|(_, _, region, _)| regions.contains(region))
+            .map(|&(name, url, region, format)| (name, scope.spawn(move || fetch(url, region, format))))
+            .collect();
         running.into_iter().map(|(name, thread)| (name, thread.join().unwrap_or_else(|_| Err("the loading thread stopped".to_string())))).collect()
     });
     let mut all = Vec::new();
@@ -139,9 +146,9 @@ pub fn load() -> Result<Loaded, String> {
 
 /// Loads a source and reads its items. The error is the reason in words.
 fn fetch(url: &str, region: Region, format: Format) -> Result<Vec<NewsItem>, String> {
-    let response = ureq::get(url).timeout(Duration::from_secs(10)).set("User-Agent", "TradePilot").call().map_err(|e| error_text(&e))?;
+    let response = client(Duration::from_secs(10)).get(url).header("User-Agent", "TradePilot").call().map_err(|e| error_text(&e))?;
     let mut body = String::new();
-    response.into_reader().take(MAX_FEED_BYTES).read_to_string(&mut body).map_err(|e| e.to_string())?;
+    response.into_body().into_reader().take(MAX_FEED_BYTES).read_to_string(&mut body).map_err(|e| error_text(&e.into()))?;
     let items = match format {
         Format::Rss => parse_feed(&body, region),
         Format::YahooSearch => parse_yahoo(&body, region),
@@ -309,11 +316,11 @@ pub fn translate_text(text: &str, pair: &str, contact: &str) -> Result<String, S
 }
 
 fn translate_piece(piece: &str, pair: &str, contact: &str) -> Result<String, String> {
-    let mut request = ureq::get(TRANSLATE_URL).timeout(Duration::from_secs(10)).set("User-Agent", "TradePilot").query("q", piece).query("langpair", pair);
+    let mut request = client(Duration::from_secs(10)).get(TRANSLATE_URL).header("User-Agent", "TradePilot").query("q", piece).query("langpair", pair);
     if !contact.trim().is_empty() {
         request = request.query("de", contact.trim());
     }
-    let body = request.call().map_err(|e| error_text(&e))?.into_string().map_err(|e| e.to_string())?;
+    let body = request.call().map_err(|e| error_text(&e))?.body_mut().read_to_string().map_err(|e| error_text(&e))?;
     let answer: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("the answer could not be read: {e}"))?;
     parse_translation(&answer)
 }
@@ -446,6 +453,13 @@ mod tests {
     use super::test_item as item;
     use super::*;
 
+    #[test]
+    fn the_source_line_names_only_the_sources_of_the_chosen_countries() {
+        assert_eq!(source_names(&Region::ALL), "CNBC, Yahoo Finance, tagesschau.de, BBC");
+        assert_eq!(source_names(&[Region::De, Region::Uk]), "tagesschau.de, BBC");
+        assert_eq!(source_names(&[]), "");
+    }
+
     const FEED: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title>
       <item>
         <title>Fed holds rates &amp; signals patience</title>
@@ -534,7 +548,7 @@ mod tests {
             item(Region::Us, 4),
         ];
         let order: Vec<String> = latest(items.clone(), 10).into_iter().map(|i| i.title).collect();
-        assert_eq!(order, ["US4", "US3", "DE50", "US2", "US1", "DE45", "UK40"], "an old US item still leads a newer German one");
+        assert_eq!(order, ["US4", "US3", "DE50", "US2", "US1", "DE45", "GB40"], "an old US item still leads a newer German one");
         // Many US news do not push the others off: a short list still has one of three from abroad.
         let many_us: Vec<NewsItem> = (10..40).map(|minute| item(Region::Us, minute)).chain(items).collect();
         let top: Vec<String> = latest(many_us, 6).into_iter().map(|i| i.title).collect();

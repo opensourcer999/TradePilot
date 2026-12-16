@@ -142,6 +142,22 @@ impl Clock for TestClock {
     }
 }
 
+/// The day the tests stand on (Monday 16-11-2026) and the expiries counted from it, so no test carries a fixed expiry date.
+#[cfg(test)]
+pub mod test_days {
+    use chrono::NaiveDate;
+
+    /// The day the tests stand on.
+    pub fn test_day() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 11, 16).unwrap_or_default()
+    }
+
+    /// The day `days` after the test day as an expiry is written (yyyyMMdd).
+    pub fn expiry(days: i64) -> String {
+        (test_day() + chrono::Duration::days(days)).format("%Y%m%d").to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

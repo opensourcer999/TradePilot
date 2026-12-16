@@ -1,4 +1,5 @@
 use super::*;
+use crate::clock::test_days::expiry;
 use crate::schedule::{Days, QuantityRule};
 use crate::templates::{ListSwitches, StopSwitches};
 use broker::ContractData;
@@ -88,6 +89,7 @@ fn app_with_a_chain_and_a_template(expiry: &str, dte: i32) -> (App, mpsc::Receiv
             bid: Some(bid),
             ask: Some(ask),
             delta: Some(delta),
+            implied_vol: None,
             updated: None,
             updated_at: Some(Instant::now()),
         });
@@ -361,6 +363,7 @@ fn app_for_a_calendar_preview(expiries: &[&str], near: i32, far: i32) -> (App, m
                 bid: Some(ask - 0.1),
                 ask: Some(ask),
                 delta: Some(0.28 - 0.014 * f64::from(k)),
+                implied_vol: None,
                 updated: None,
                 updated_at: Some(Instant::now()),
             });
@@ -394,7 +397,7 @@ fn opening_execution(con_id: i32, side: &str, price: f64) -> StoredExecution {
         order_id: 10,
         order_ref: "TraPi-10".into(),
         sec_type: "OPT".into(),
-        expiry: "20261116".into(),
+        expiry: expiry(0),
         right: "P".into(),
         strike: 6690.0,
         side: side.into(),
@@ -649,7 +652,7 @@ fn execution(id: &str, order: i32, reference: &str, con: i32, strike: f64, side:
         exec_id: id.into(),
         order_id: order,
         order_ref: reference.into(),
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         sec_type: "OPT".into(),
         right: "P".into(),
         strike,
@@ -698,7 +701,7 @@ fn app_with_a_sent_instant_option(action: &str, right: &str) -> (App, mpsc::Rece
     app.next_order_id = Some(30);
     app.instant.account = "DU1234567".into();
     app.instant.sec_type = "OPT".into();
-    app.instant.expiry = "20261113".into();
+    app.instant.expiry = expiry(-3);
     app.instant.strike = "7400".into();
     app.instant.right = right.into();
     app.instant.action = action.into();
@@ -719,13 +722,15 @@ fn quote<'a>(app: &'a App, label: &str) -> &'a QuoteRow {
 // ---- schedules: a run enters its trade through the one template path ----
 
 /// The expiry of the test chain (0 DTE on the Monday the clock of the tests stands on).
-const SCHEDULE_EXPIRY: &str = "20261116";
+fn schedule_expiry() -> String {
+    expiry(0)
+}
 
 /// An app with the test chain and the `PutSpread` template #4 on the Monday of the tests, the
 /// clock at 09:35:`second` New York time, and one schedule (09:35:00, five minutes of window,
 /// one contract, Monday to Friday) whose run is made.
 fn app_with_a_schedule(second: u32) -> (App, mpsc::Receiver<TwsCommand>) {
-    let (mut app, commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     app.schedule.list = vec![a_schedule(1)];
     set_schedule_clock(&mut app, second);
     app.update_schedule_runs();
@@ -798,29 +803,7 @@ fn vix_below(limit: i64) -> Condition {
 
 /// The VIX quote of the Live Data page with `last` as its price.
 fn push_vix(app: &mut App, last: f64) {
-    app.quotes.push(QuoteRow {
-        label: "VIX".into(),
-        req_id: 1,
-        bid: None,
-        ask: None,
-        last: Some(last),
-        last_move: None,
-        bid_size: None,
-        ask_size: None,
-        last_size: None,
-        close: None,
-        open: None,
-        last_update: None,
-        acknowledged: true,
-        requested_at: Instant::now(),
-        attempts: 1,
-        history_req_id: None,
-        history: None,
-        prev_close: None,
-        bars_req_id: None,
-        curve_req_id: None,
-        curve: Vec::new(),
-    });
+    app.quotes.push(QuoteRow { last: Some(last), acknowledged: true, ..QuoteRow::new("VIX", 1, Instant::now()) });
 }
 
 /// An `App` with no TWS session at all (as after start or a connection loss).
@@ -841,12 +824,13 @@ fn quoted_option(con_id: i32, right: &str, strike: f64, bid: f64, ask: f64, delt
         symbol: "SPX".into(),
         right: right.into(),
         strike,
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         local_symbol: String::new(),
         req_id: Some(900 + con_id),
         bid: Some(bid),
         ask: Some(ask),
         delta: Some(delta),
+        implied_vol: None,
         updated: None,
         updated_at: Some(Instant::now()),
     }
@@ -872,7 +856,7 @@ fn stored_put_spread() -> StoredTrade {
         long_call: None,
         put_ratio: 1,
         call_ratio: 1,
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         status: "Open".into(),
         price_close: None,
         stop_order_id: None,
@@ -929,6 +913,7 @@ fn spx_call_quote(con_id: i32, strike: f64, expiry: &str, bid: f64, ask: f64) ->
         bid: Some(bid),
         ask: Some(ask),
         delta: Some(0.15),
+        implied_vol: None,
         updated: None,
         updated_at: Some(Instant::now()),
     }

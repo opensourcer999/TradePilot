@@ -453,7 +453,7 @@ fn conditions_are_saved_from_the_form_and_one_that_a_schedule_uses_is_not_delete
 
 #[test]
 fn a_valid_form_is_saved_as_a_schedule_and_a_faulty_one_keeps_the_page_open() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let form = ScheduleForm { account: "DU1234567".into(), template_id: 4, ..ScheduleForm::new_default() };
     app.save_schedule_form(form.clone());
     assert_eq!(app.schedule.list.len(), 1);
@@ -471,7 +471,7 @@ fn a_valid_form_is_saved_as_a_schedule_and_a_faulty_one_keeps_the_page_open() {
 
 #[test]
 fn deleting_a_schedule_frees_the_schedules_that_waited_for_it_and_a_blocked_file_is_never_written() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     app.schedule.list = vec![a_schedule(1), Schedule { linked_schedule_id: 1, ..a_schedule(2) }];
     app.schedule.selected = Some(1);
     app.schedule.confirm_delete = Some(1);

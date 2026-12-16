@@ -3,7 +3,7 @@
 
 use super::{card_bg, muted_text, text_primary, white_card, App, Instant, RichText, ACCENT_BLUE, ORANGE_WARN};
 use crate::i18n::date_pattern_in;
-use crate::news::{self, NewsItem};
+use crate::news::{self, NewsItem, Region};
 use crate::storage::{data_file, read_json_file, write_json_file};
 use chrono::{DateTime, Local};
 use eframe::egui;
@@ -57,6 +57,8 @@ pub(super) struct NewsState {
     /// While the News screen is open: the time of the newest item seen before it was opened. Newer items are listed first and marked
     /// as new, also after they count as seen.
     new_after: Option<i64>,
+    /// The new items opened since then: they lose their "new" mark but keep their place in the list.
+    read: Vec<String>,
     /// The frame the News screen was last drawn in, to tell when it is opened anew.
     page_frame: Option<u64>,
     /// "Show news" on the Dashboard has set `new_after` to what was seen before it took everything as seen; the News screen keeps it.
@@ -106,15 +108,42 @@ fn strip_of(ui: &egui::Ui, rect: egui::Rect) -> egui::Rect {
 }
 
 impl App {
-    /// Starts loading the feeds (not in tests: they have no network).
+    /// The countries whose news are loaded (Settings > News).
+    pub(super) fn news_regions(&self) -> Vec<Region> {
+        Region::ALL.into_iter().filter(|region| !self.settings.news_regions_off.iter().any(|key| key == region.label())).collect()
+    }
+
+    /// Switches the news of `region` on or off: the items of a country switched off go at once, and the news are loaded anew
+    /// (a load that is still running was started for the countries before).
+    pub(super) fn set_news_region(&mut self, region: Region, on: bool) {
+        let off = &mut self.settings.news_regions_off;
+        let was_on = !off.iter().any(|key| key == region.label());
+        if on == was_on {
+            return;
+        }
+        if on {
+            off.retain(|key| key != region.label());
+        } else {
+            off.push(region.label().to_string());
+        }
+        let regions = self.news_regions();
+        self.news.items.retain(|item| regions.contains(&item.region));
+        self.news.receiver = None;
+        self.news.attempted = None;
+        self.news.error = None;
+        self.news.failed_sources.clear();
+    }
+
+    /// Starts loading the feeds of the chosen countries (not in tests: they have no network). With none chosen nothing is loaded.
     fn start_news_load(&mut self) {
         self.news.attempted = Some(self.clock.instant());
-        if cfg!(test) {
+        let regions = self.news_regions();
+        if cfg!(test) || regions.is_empty() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(news::load());
+            let _ = sender.send(news::load(&regions));
         });
         self.news.receiver = Some(receiver);
     }
@@ -228,6 +257,7 @@ impl App {
         ui.add_space(10.0);
         if show {
             self.news.new_after = self.seen_up_to();
+            self.news.read.clear();
             self.news.opened_by_show = true;
             self.page = crate::i18n::Page::News;
         }
@@ -280,6 +310,7 @@ impl App {
         if opened_anew && !std::mem::take(&mut self.news.opened_by_show) {
             self.load_seen();
             self.news.new_after = self.seen_up_to();
+            self.news.read.clear();
         }
         self.news.page_frame = Some(frame);
         ui.horizontal(|ui| {
@@ -295,7 +326,20 @@ impl App {
                 ui.label(RichText::new(format!("{} {}", self.tr("Updated", "Stand"), at.format("%H:%M:%S"))).small().color(muted_text()));
             }
         });
-        ui.label(RichText::new(news::source_names()).small().color(muted_text()));
+        let regions = self.news_regions();
+        if regions.is_empty() {
+            ui.label(
+                RichText::new(
+                    self.tr(
+                        "No country is chosen for the news: Settings > News.",
+                        "Für die Nachrichten ist kein Land ausgewählt: Einstellungen > Nachrichten.",
+                    ),
+                )
+                .color(muted_text()),
+            );
+            return;
+        }
+        ui.label(RichText::new(news::source_names(&regions)).small().color(muted_text()));
         if let Some(reason) = self.news.translation.error.clone() {
             ui.label(
                 RichText::new(format!(
@@ -345,21 +389,7 @@ impl App {
         } else {
             usize::MAX
         };
-        let mut rows: Vec<NewsRow> = Vec::new();
-        let shown: Vec<(NewsItem, bool)> = page_order(&self.news.items, self.news.new_after).into_iter().take(visible).collect();
-        for (index, (item, fresh)) in shown.into_iter().enumerate() {
-            let opened = self.news.opened.as_deref() == Some(item.key());
-            if index < visible {
-                self.want_translation(&ctx, item.region, &item.title);
-            }
-            if opened {
-                self.want_translation(&ctx, item.region, &item.text);
-            }
-            let title = self.translated(item.region, &item.title);
-            let text = if opened { self.translated(item.region, &item.text) } else { None };
-            let translated = title.is_some() || text.is_some();
-            rows.push(NewsRow { title: title.unwrap_or_else(|| item.title.clone()), text: text.unwrap_or_else(|| item.text.clone()), translated, fresh, item });
-        }
+        let rows = self.news_rows(&ctx, visible);
         let mut toggled: Option<String> = None;
         white_card(ui, |ui| {
             let cell = |ui: &mut egui::Ui, width: f32, text: RichText| {
@@ -433,8 +463,52 @@ impl App {
             }
         });
         if let Some(key) = toggled {
-            self.news.opened = if self.news.opened.as_deref() == Some(key.as_str()) { None } else { Some(key) };
+            self.toggle_news_item(key);
         }
+    }
+
+    /// The lines of the table for the `visible` items at the top, translated as far as that is there; what is on the screen is asked to
+    /// be translated first.
+    fn news_rows(&mut self, ctx: &egui::Context, visible: usize) -> Vec<NewsRow> {
+        let mut rows: Vec<NewsRow> = Vec::new();
+        let shown: Vec<(NewsItem, bool)> = page_order(&self.news.items, self.news.new_after).into_iter().take(visible).collect();
+        for (index, (item, fresh)) in shown.into_iter().enumerate() {
+            let opened = self.news.opened.as_deref() == Some(item.key());
+            if index < visible {
+                self.want_translation(ctx, item.region, &item.title);
+            }
+            if opened {
+                self.want_translation(ctx, item.region, &item.text);
+            }
+            let title = self.translated(item.region, &item.title);
+            let text = if opened { self.translated(item.region, &item.text) } else { None };
+            let translated = title.is_some() || text.is_some();
+            rows.push(NewsRow {
+                title: title.unwrap_or_else(|| item.title.clone()),
+                text: text.unwrap_or_else(|| item.text.clone()),
+                translated,
+                fresh: self.marked_new(&item, fresh),
+                item,
+            });
+        }
+        rows
+    }
+
+    /// A click on the line of an item: opens it (and closes the one open before) or closes it. An opened item has been read.
+    fn toggle_news_item(&mut self, key: String) {
+        if self.news.opened.as_deref() == Some(key.as_str()) {
+            self.news.opened = None;
+            return;
+        }
+        if !self.news.read.contains(&key) {
+            self.news.read.push(key.clone());
+        }
+        self.news.opened = Some(key);
+    }
+
+    /// Whether the News screen marks `item` as new: it arrived since the screen was opened (`fresh`) and has not been opened since.
+    fn marked_new(&self, item: &NewsItem, fresh: bool) -> bool {
+        fresh && !self.news.read.iter().any(|key| key == item.key())
     }
 }
 
@@ -468,6 +542,27 @@ mod tests {
         assert_eq!(app.unseen_news().len(), 1);
     }
 
+    /// The headlines the News screen marks as new, in its order.
+    fn marked_new(app: &App) -> Vec<String> {
+        page_order(&app.news.items, app.news.new_after).into_iter().filter(|(item, fresh)| app.marked_new(item, *fresh)).map(|(item, _)| item.title).collect()
+    }
+
+    #[test]
+    fn a_new_item_loses_its_mark_once_it_is_opened_and_keeps_its_place() {
+        let mut app = App::new(Some("test".to_string()), None);
+        deliver(&mut app, vec![item_at(2), item_at(1)]);
+        deliver(&mut app, vec![item_at(4), item_at(3), item_at(2), item_at(1)]);
+        app.news.new_after = app.seen_up_to();
+        assert_eq!(marked_new(&app), ["US4", "US3"]);
+        let key = item_at(3).key().to_string();
+        app.toggle_news_item(key.clone());
+        assert_eq!(marked_new(&app), ["US4"], "opened: no longer new");
+        app.toggle_news_item(key);
+        assert_eq!(marked_new(&app), ["US4"], "closed again: still read");
+        let order: Vec<String> = page_order(&app.news.items, app.news.new_after).into_iter().map(|(item, _)| item.title).collect();
+        assert_eq!(order, ["US4", "US3", "US2", "US1"], "the opened item stays where it was");
+    }
+
     #[test]
     fn a_load_with_fewer_items_does_not_make_seen_news_new_again() {
         let mut app = App::new(Some("test".to_string()), None);
@@ -492,6 +587,21 @@ mod tests {
                 .collect();
         assert_eq!(order, expected);
         assert!(page_order(&items, None).iter().all(|(_, fresh)| !fresh), "before anything was seen nothing is new");
+    }
+
+    #[test]
+    fn a_country_switched_off_loses_its_news_at_once_and_the_news_are_loaded_anew() {
+        let mut app = App::new(Some("test".to_string()), None);
+        assert_eq!(app.news_regions(), news::Region::ALL, "every country by default");
+        app.news.items = vec![news::test_item(news::Region::Us, 1), news::test_item(news::Region::Uk, 2), news::test_item(news::Region::De, 3)];
+        app.news.attempted = Some(app.clock.instant());
+        app.set_news_region(news::Region::Uk, false);
+        assert_eq!(app.settings.news_regions_off, ["GB"]);
+        assert_eq!(app.news.items.iter().map(|item| item.region).collect::<Vec<_>>(), [news::Region::Us, news::Region::De]);
+        assert!(app.news.attempted.is_none(), "the next frame loads the news of the countries left");
+        assert_eq!(app.news_regions(), [news::Region::De, news::Region::Us]);
+        app.set_news_region(news::Region::Uk, true);
+        assert_eq!(app.settings.news_regions_off, Vec::<String>::new());
     }
 
     #[test]

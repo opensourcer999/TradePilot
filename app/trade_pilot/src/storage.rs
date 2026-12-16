@@ -722,6 +722,10 @@ pub struct PersistedSettings {
     /// this existed has none, so every reason stays on as it was.
     #[serde(default)]
     pub alerts_off: Vec<String>,
+    /// The countries whose news are not loaded (`news::Region::label`: DE, GB, US). A settings file from before this existed has
+    /// none, so the news of every country come as before.
+    #[serde(default)]
+    pub news_regions_off: Vec<String>,
 }
 
 /// Replaces the stored copy of `trade` (same day, order, trade type and strikes) in the database
@@ -793,6 +797,7 @@ pub fn append_execution(path: &Path, execution: &StoredExecution) -> io::Result<
 
 #[cfg(test)]
 mod tests {
+    use crate::clock::test_days::expiry;
 
     #[test]
     fn a_json_file_is_read_and_written_and_its_problems_are_reasons_not_silence() {
@@ -861,7 +866,7 @@ mod tests {
             long_call: None,
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             status: "Open".into(),
             price_close: None,
             stop_order_id: None,
@@ -1070,15 +1075,7 @@ mod tests {
             risk_max_daily_loss: "750".to_string(),
             risk_max_orders_per_minute: "6".to_string(),
             risk_max_contracts_live: 1,
-            symbol_configs: vec![SymbolConfig {
-                symbol: "SPX".to_string(),
-                required_dtes: "0".to_string(),
-                put_otm: "220".to_string(),
-                call_otm: "200".to_string(),
-                put_itm: "20".to_string(),
-                call_itm: "20".to_string(),
-                extended_quote_strikes: false,
-            }],
+            symbol_configs: vec![SymbolConfig { symbol: "SPX".to_string() }],
             ticker_price_symbol: "SPX".to_string(),
             ticker_delta_symbol: "SPX".to_string(),
             stop_flags: StopSafetyFlags { close_on_stop_margin_rejection: false, close_beyond_stop_enabled: false, close_beyond_stop_market_order: true },
@@ -1086,6 +1083,7 @@ mod tests {
             close_beyond_stop_wait_seconds: "10".to_string(),
             alert_flags: AlertFlags { missing_stop_notifications_enabled: true, high_slippage_notifications_enabled: true, retry_on_margin_rejection: false },
             alerts_off: Vec::new(),
+            news_regions_off: Vec::new(),
             high_slippage_pct: "100".to_string(),
             backup_machine_name: "TESTHOST".to_string(),
             lang: Lang::De,
@@ -1209,7 +1207,7 @@ mod tests {
             long_call: None,
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261116".into(),
+            expiry: expiry(0),
             status: "Open".into(),
             price_close: None,
             stop_order_id: Some(11),

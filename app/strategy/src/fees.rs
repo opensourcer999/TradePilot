@@ -84,6 +84,7 @@ pub fn trade_fees_indexed<S: std::hash::BuildHasher>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_days::expiry;
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -99,7 +100,7 @@ mod tests {
             order_id,
             order_ref: String::new(),
             sec_type: "OPT".to_string(),
-            expiry: "20261116".to_string(),
+            expiry: expiry(0),
             right: "P".to_string(),
             strike: 7300.0,
             side: "BOT".to_string(),

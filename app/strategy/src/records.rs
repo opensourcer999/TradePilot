@@ -3,24 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One row of Settings > Market Data > "Configure Symbols" - a user-maintained list (this
-/// app never invents a row; it starts empty until the user adds one via "Save Symbol").
+/// One row of Settings > Market Data > "Configure Symbols": an underlying whose options are followed. Which expiries are loaded
+/// comes from TWS and the Quotes page, which strikes get quotes from the strike filter there. Fields of older settings files
+/// (DTEs, strike windows) are ignored when read.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SymbolConfig {
     /// The underlying, e.g. "SPX".
     pub symbol: String,
-    /// The expirations to keep quotes for, as days to expiry separated by commas ("0,1,2"); empty = 0.
-    pub required_dtes: String,
-    /// How many points below the price puts are quoted; empty = the default of the symbol.
-    pub put_otm: String,
-    /// How many points above the price calls are quoted; empty = the default of the symbol.
-    pub call_otm: String,
-    /// How many points above the price puts are quoted; empty = the default of the symbol.
-    pub put_itm: String,
-    /// How many points below the price calls are quoted; empty = the default of the symbol.
-    pub call_itm: String,
-    /// Quote more strikes than the window asks for.
-    pub extended_quote_strikes: bool,
 }
 
 /// One trade this app opened (the fields stored so far). Prices are `Decimal` (`coding_guideline.md`

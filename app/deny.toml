@@ -2,6 +2,13 @@
 # every dependency. Run from this folder: `cargo deny check`.
 
 [graph]
+# The systems the release packages are built for (.github/workflows/release.yml).
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
 all-features = false
 
 [advisories]
@@ -30,7 +37,6 @@ allow = [
     "Zlib",
     "0BSD",
     "Unlicense",
-    "CC0-1.0",
     "BSL-1.0",
     "Unicode-3.0",
     "CDLA-Permissive-2.0",

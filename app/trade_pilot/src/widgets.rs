@@ -1662,11 +1662,12 @@ pub fn market_badge(ui: &mut egui::Ui, text: &str, open: bool) {
 }
 
 /// The points of a curve inside `rect`, oldest first, and the height of `base` (a reference line such as the prior close) on the
-/// same scale. The scale is the curve's own low to high, so even small moves fill the height of the box; `base` gets a height only
-/// when it lies within that range (a reference far away, after a gap at the open, would squeeze the curve into a thin band). A flat
-/// curve runs through the middle.
+/// same scale. Each value lies at its share (0 to 1) of the width in `shares`, so a curve that covers only part of its span
+/// fills only that part. The scale is the curve's own low to high, so even small moves fill the height of the box; `base` gets a
+/// height only when it lies within that range (a reference far away, after a gap at the open, would squeeze the curve into a thin
+/// band). A flat curve runs through the middle.
 #[must_use]
-pub fn sparkline_points(values: &[f64], base: Option<f64>, rect: egui::Rect) -> (Vec<egui::Pos2>, Option<f32>) {
+pub fn sparkline_points(values: &[f64], shares: &[f32], base: Option<f64>, rect: egui::Rect) -> (Vec<egui::Pos2>, Option<f32>) {
     let (min, max) = values.iter().copied().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| (low.min(v), high.max(v)));
     if values.is_empty() || !min.is_finite() || !max.is_finite() {
         return (Vec::new(), None);
@@ -1676,12 +1677,7 @@ pub fn sparkline_points(values: &[f64], base: Option<f64>, rect: egui::Rect) -> 
         let share = if span.abs() < f64::EPSILON { 0.5 } else { ((value - min) / span).to_f32().unwrap_or(0.5) };
         rect.bottom() - share * rect.height()
     };
-    let steps = values.len().saturating_sub(1).max(1).to_f32().unwrap_or(1.0);
-    let points = values
-        .iter()
-        .enumerate()
-        .map(|(index, value)| egui::pos2(rect.left() + rect.width() * (index.to_f32().unwrap_or(0.0) / steps), y_of(*value)))
-        .collect();
+    let points = values.iter().zip(shares).map(|(value, share)| egui::pos2(rect.left() + rect.width() * share.clamp(0.0, 1.0), y_of(*value))).collect();
     (points, base.filter(|base| (min..=max).contains(base)).map(y_of))
 }
 
@@ -1720,8 +1716,9 @@ pub fn sparkline_pieces(values: &[f64], points: &[egui::Pos2], base: Option<f64>
 
 /// A small curve drawn against its reference (the prior close) like a baseline chart: green where it is at or above the
 /// reference, red where it is below, each part filled softly towards the dashed reference line, and a dot at the newest
-/// value. The frame takes the colour of the day. Nothing is drawn for fewer than two values.
-pub fn sparkline(ui: &mut egui::Ui, values: &[f64], base: Option<f64>, size: egui::Vec2) -> egui::Response {
+/// value. Each value lies at its share of the width (`shares`, see `sparkline_points`). The frame takes the colour of the day.
+/// Nothing is drawn for fewer than two values.
+pub fn sparkline(ui: &mut egui::Ui, values: &[f64], shares: &[f32], base: Option<f64>, size: egui::Vec2) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
     let reference = base.or_else(|| values.first().copied());
     let up = match (values.last(), reference) {
@@ -1733,7 +1730,7 @@ pub fn sparkline(ui: &mut egui::Ui, values: &[f64], base: Option<f64>, size: egu
     painter.rect_filled(rect, 6.0, color.gamma_multiply(0.10));
     painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, color.gamma_multiply(0.35)));
     let inner = rect.shrink2(egui::vec2(6.0, 5.0));
-    let (points, base_y) = sparkline_points(values, reference, inner);
+    let (points, base_y) = sparkline_points(values, shares, reference, inner);
     if points.len() < 2 {
         return response;
     }
@@ -2167,19 +2164,26 @@ mod tests {
     #[test]
     fn a_curve_fills_its_box_with_the_highest_value_on_top_and_the_reference_line_inside() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 20.0));
-        let (points, base_y) = sparkline_points(&[10.0, 20.0, 15.0], Some(12.0), rect);
+        let (points, base_y) = sparkline_points(&[10.0, 20.0, 15.0], &[0.0, 0.5, 1.0], Some(12.0), rect);
         assert_eq!(points.len(), 3);
         assert!(points[0].x.abs() < 1e-3 && (points[2].x - 100.0).abs() < 1e-3, "{points:?}");
         assert!(points[1].y.abs() < 1e-3 && (points[0].y - 20.0).abs() < 1e-3, "the highest value is on top, the lowest at the bottom: {points:?}");
         let base_y = base_y.unwrap();
         assert!(base_y > points[1].y && base_y < points[0].y, "the reference line lies between them");
         // A flat curve runs through the middle, and nothing is drawn without values.
-        assert!((sparkline_points(&[5.0, 5.0], None, rect).0[0].y - 10.0).abs() < 1e-3);
-        assert_eq!(sparkline_points(&[], None, rect).0.len(), 0);
+        assert!((sparkline_points(&[5.0, 5.0], &[0.0, 1.0], None, rect).0[0].y - 10.0).abs() < 1e-3);
+        assert_eq!(sparkline_points(&[], &[], None, rect).0.len(), 0);
         // A reference far away does not squeeze the curve: a move of 2 points still fills the whole height, and the line is left out.
-        let (below, base_y) = sparkline_points(&[7250.0, 7252.0], Some(7300.0), rect);
+        let (below, base_y) = sparkline_points(&[7250.0, 7252.0], &[0.0, 1.0], Some(7300.0), rect);
         assert!((below[0].y - 20.0).abs() < 1e-3 && below[1].y.abs() < 1e-3, "{below:?}");
         assert_eq!(base_y, None);
+    }
+
+    #[test]
+    fn a_curve_of_part_of_the_day_covers_only_that_part_of_the_box() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 20.0));
+        let (points, _) = sparkline_points(&[10.0, 11.0, 12.0], &[0.0, 0.1, 0.25], None, rect);
+        assert_eq!(points.iter().map(|p| p.x).collect::<Vec<_>>(), [0.0, 10.0, 25.0], "a quarter of the day fills a quarter of the width");
     }
 
     /// The whole way through egui with the mouse, on a table with selection boxes like those of the Dashboard: the border between
@@ -2251,7 +2255,7 @@ mod tests {
         let weights = [2.0, 1.2, 2.4, 1.6, 0.6, 0.7, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.6];
         let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (t, w))| TableColumn::new(*t, w, i >= 4)).collect();
         let row = vec![TableCell::new("x"); 15];
-        // The card content width of "Deine Trades" at the app's default, sidebar-expanded window (1430px wide): the
+        // The card content width of "Deine Trades" in a 1430px wide window with the sidebar expanded: the
         // same figure derived from `app.rs`'s `SidePanel` (320), `CentralPanel` margin (20 each side) and
         // `framed_card`'s own metal margin (21 each side) + scrollbar gap (10).
         let card_width = 1430.0 - 320.0 - 2.0 * 20.0 - 2.0 * 21.0 - 10.0;

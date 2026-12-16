@@ -5,7 +5,7 @@ name = "trade_pilot"
 # FileVersion/ProductVersion resource embedded by build.rs. In the V1.1.X series,
 # increase X by 1 for each code change, up to 99. The built .exe is named
 # TradePilot-V{major}.{minor}.{patch}.exe by build.ps1.
-version = "1.1.1"
+version = "1.2.0"
 edition = "2021"
 publish = false
 license.workspace = true
@@ -28,10 +28,10 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 egui_extras = { version = "0.29", default-features = false, features = ["datepicker"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 raw-window-handle = "0.6"
-rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
-lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "webpki-roots"] }
 keyring = "4.2"
 
 [lints]

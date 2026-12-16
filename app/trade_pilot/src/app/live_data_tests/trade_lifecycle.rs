@@ -3,6 +3,7 @@
 //! credit) with its stop #11 at 0.90 and its profit target #12 at 0.15.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 /// The app is closed and started again: what it only kept in memory is gone, the trades are those it had stored.
 fn restart(app: &mut App) {
@@ -629,7 +630,7 @@ fn put_held(con_id: i32, strike: f64, quantity: f64, average_cost: f64) -> broke
         contract_id: con_id.to_string(),
         symbol: "SPX".into(),
         security_type: "OPT".into(),
-        expiry: "20261218".into(),
+        expiry: expiry(32),
         strike,
         right: "P".into(),
         multiplier: Some(100.0),
@@ -662,7 +663,7 @@ fn positions_opened_in_tws_are_taken_over_as_an_open_trade_once_tws_has_listed_t
     app.confirm_import();
     let trade = app.trades_stored.first().expect("taken over").clone();
     assert_eq!((trade.order_id, trade.label().as_str(), trade.qty, trade.status.as_str()), (-1, "SPX PutSpread 6650/6640 P", 2, "Open"));
-    assert_eq!((trade.price_open, trade.multiplier, trade.expiry.as_str()), (Decimal::new(7, 1), 100, "20261218"));
+    assert_eq!((trade.price_open, trade.multiplier, trade.expiry.as_str()), (Decimal::new(7, 1), 100, expiry(32).as_str()));
     assert!(
         app.log_lines.iter().any(|l| l.contains("Trade imported from TWS positions: TraPi-Imp-1 SPX PutSpread 6650/6640 P x2")
             && l.contains("entry 0.7 (the average cost TWS reports)")),
@@ -870,7 +871,7 @@ fn a_trade_on_a_symbol_no_setting_follows_gets_its_chain_and_quotes_for_its_legs
         _ => None,
     });
     let lookup = sent.iter().find_map(|c| match c {
-        TwsCommand::RequestContractDetails { req_id, contract } if contract.symbol == "INTC" && contract.last_trade_date_or_contract_month == "20261218" => {
+        TwsCommand::RequestContractDetails { req_id, contract } if contract.symbol == "INTC" && contract.last_trade_date_or_contract_month == expiry(32) => {
             Some(*req_id)
         }
         _ => None,
@@ -887,7 +888,7 @@ fn a_trade_on_a_symbol_no_setting_follows_gets_its_chain_and_quotes_for_its_legs
                 con_id,
                 symbol: "INTC".into(),
                 sec_type: "OPT".into(),
-                expiry: "20261218".into(),
+                expiry: expiry(32),
                 strike,
                 right: "P".into(),
                 exchange: "SMART".into(),

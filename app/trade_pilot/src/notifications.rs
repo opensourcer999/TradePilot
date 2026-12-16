@@ -1,4 +1,4 @@
-use crate::http_error::error_text;
+use crate::http_error::{client, error_text};
 use serde::Serialize;
 use std::time::Duration;
 
@@ -71,7 +71,7 @@ pub struct WebhookPayload<'a> {
 /// webhook receivers (Slack/Discord/Zapier/n8n/etc. incoming webhooks, or a custom endpoint).
 pub fn send_notification_webhook(url: &str, event: &str, message: &str) -> Result<(), String> {
     let body = serde_json::to_string(&WebhookPayload { event, message }).map_err(|e| e.to_string())?;
-    ureq::post(url).timeout(Duration::from_secs(10)).set("Content-Type", "application/json").send_string(&body).map_err(|e| error_text(&e))?;
+    client(Duration::from_secs(10)).post(url).header("Content-Type", "application/json").send(&body).map_err(|e| error_text(&e))?;
     Ok(())
 }
 

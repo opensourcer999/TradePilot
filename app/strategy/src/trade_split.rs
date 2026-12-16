@@ -226,6 +226,7 @@ fn side_adjustments(adjustments: &StopAdjustments, short: Option<i32>, stop: Opt
 mod tests {
     use super::*;
     use crate::records::{StopAdjustment, StoredLeg};
+    use crate::test_days::expiry;
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -256,7 +257,7 @@ mod tests {
             long_call: Some(leg(4, "6110")),
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261120".into(),
+            expiry: expiry(4),
             status: "Open".into(),
             price_close: None,
             stop_order_id: Some(41),
@@ -296,7 +297,7 @@ mod tests {
             order_id: 40,
             order_ref: crate::trade_rebuild::order_ref(40, ""),
             sec_type: "OPT".into(),
-            expiry: "20261120".into(),
+            expiry: expiry(4),
             right: String::new(),
             strike: 0.0,
             side: side.into(),

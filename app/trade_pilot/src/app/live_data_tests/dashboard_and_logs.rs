@@ -1,6 +1,7 @@
 //! The log, the list of trades, the SPX curve and the top bar.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 #[test]
 fn the_text_of_the_logs_page_is_built_again_only_after_a_new_line() {
@@ -72,7 +73,7 @@ fn broker_log_entries_preserve_raw_payload_and_line_breaks() {
     let folder = crate::test_support::TempDir::new("broker-log");
     app.log_dir = Some(folder.to_path_buf());
     app.settings.lang = Lang::De;
-    app.chains.pending_lookups.push((5007, "SPX".into(), "20261210".into()));
+    app.chains.pending_lookups.push((5007, "SPX".into(), expiry(24)));
     app.chains.underlyings.push(Underlying { symbol: "DAX".into(), req_id: 5008, price: None, price_at: None, chain_requested: false });
     let warning = "TWS 10168 (reqId 5008): Requested market data is not subscribed. Delayed market data is not enabled";
     let raw = "TWS raw updatePortfolio message: example portfolio payload\nsecond line";
@@ -154,6 +155,38 @@ fn the_spx_day_curve_comes_from_one_minute_bars_and_the_forming_bar_replaces_its
     assert_eq!(spx.last, None, "a bar is never taken for the price SPX is traded on");
     assert_eq!(percent_change(7425.0, 7500.0).map(|p| (p * 100.0).round()), Some(-100.0));
     assert_eq!(percent_change(7425.0, 0.0), None);
+}
+
+/// A one-minute bar of `day` days after the test day at `time`, as TWS writes its time.
+fn bar_at(day: i64, time: &str) -> String {
+    let date = crate::clock::test_days::test_day() + chrono::Duration::days(day);
+    format!("{} {time}", date.format("%Y%m%d"))
+}
+
+#[test]
+fn a_bar_of_a_new_day_starts_the_spx_curve_anew() {
+    let mut curve = Vec::new();
+    push_curve_point(&mut curve, bar_at(0, "15:30:00"), 7400.0);
+    push_curve_point(&mut curve, bar_at(0, "15:31:00"), 7401.0);
+    push_curve_point(&mut curve, bar_at(1, "15:30:00"), 7390.0);
+    assert_eq!(curve, [(bar_at(1, "15:30:00"), 7390.0)], "yesterday's bars are gone");
+}
+
+#[test]
+fn the_spx_curve_spans_the_whole_session_and_grows_from_left_to_right() {
+    // The open and the next two minutes of a regular session (390 minutes), the live price an hour after the open.
+    let curve = [(bar_at(0, "15:30:00"), 7400.0), (bar_at(0, "15:31:00"), 7401.0), (bar_at(0, "15:32:00"), 7402.0)];
+    let (values, shares) = day_curve(&curve, 390, Some((7405.0, 60)));
+    assert_eq!(values, [7400.0, 7401.0, 7402.0, 7405.0]);
+    let expected = [0.0, 1.0 / 390.0, 2.0 / 390.0, 60.0 / 390.0];
+    assert!(shares.iter().zip(expected).all(|(share, want)| (share - want).abs() < 1e-6), "{shares:?}");
+    // A missing minute keeps its place: the bar after it lies at its own minute.
+    let gap = [(bar_at(0, "15:30:00"), 7400.0), (bar_at(0, "15:40:00"), 7401.0)];
+    let (_, shares) = day_curve(&gap, 390, None);
+    assert!((shares[1] - 10.0 / 390.0).abs() < 1e-6, "{shares:?}");
+    // At the close the curve reaches the right edge; an early close (210 minutes) is a shorter day.
+    let (_, shares) = day_curve(&curve, 210, Some((7405.0, 210)));
+    assert!((shares[3] - 1.0).abs() < 1e-6, "{shares:?}");
 }
 
 #[test]

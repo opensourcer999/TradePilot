@@ -1971,14 +1971,15 @@ fn planned_trades(
 }
 
 /// The trading class an option of `symbol` is traded in here: the weekly/PM-settled class for the
-/// index options; `None` = let TWS pick the standard one. Without it, an SPX option expiring on a
-/// monthly expiration day is ambiguous (SPX and SPXW share the date).
+/// US index options, and for the DAX its standard class `ODAX`, which is not named like the symbol; `None` = let TWS pick the
+/// standard one. Without it, an SPX option expiring on a monthly expiration day is ambiguous (SPX and SPXW share the date).
 #[must_use]
 pub fn option_trading_class(symbol: &str) -> Option<&'static str> {
     match symbol {
         "SPX" => Some("SPXW"),
         "RUT" => Some("RUTW"),
         "NDX" => Some("NDXP"),
+        "DAX" => Some("ODAX"),
         _ => None,
     }
 }
@@ -2223,6 +2224,7 @@ fn fill_limit_step(template: &TradeTemplate, symbol: &str, legs: usize, action: 
 mod tests {
     use super::*;
     use crate::templates::ExitSwitches;
+    use crate::test_days::expiry;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
@@ -2233,7 +2235,7 @@ mod tests {
             con_id,
             strike,
             right: right.into(),
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             bid,
             ask,
             delta,
@@ -2569,7 +2571,7 @@ mod tests {
         let order = build_entry_order(&t, &out, 1, "").unwrap();
         let short = out.put.as_ref().unwrap().short.as_ref().unwrap();
         assert_eq!((order.sec_type, order.action.as_str(), order.trading_class.as_str()), ("OPT", "SELL", "SPXW"));
-        assert_eq!((order.strike, order.right.as_str(), order.expiry.as_str()), (Some(short.strike), "P", "20261113"));
+        assert_eq!((order.strike, order.right.as_str(), order.expiry.as_str()), (Some(short.strike), "P", expiry(-3).as_str()));
         assert_eq!(order.legs, [] as [crate::trade_entry::ComboLegSpec; 0]);
         assert_eq!(order.limit, fix_price(out.entry_price.unwrap().abs(), "SPX", 1).unwrap());
         assert!(order.limit > Decimal::ZERO);
@@ -2684,8 +2686,14 @@ mod tests {
 
     // ---- calendars ----
 
-    const NEAR: &str = "20261113";
-    const FAR: &str = "20261120";
+    /// The near expiry of the calendars (the one of `chain()`) and the far one.
+    fn near() -> String {
+        expiry(-3)
+    }
+
+    fn far() -> String {
+        expiry(4)
+    }
 
     /// The near chain (`chain()`) plus a far chain with the same strikes, every option $1.00 dearer.
     fn calendar_chain() -> Vec<Leg> {
@@ -2695,7 +2703,7 @@ mod tests {
             .map(|l| {
                 let ask = l.ask + d("1");
                 let bid = ask - d("0.10");
-                Leg { con_id: l.con_id + 100, expiry: FAR.into(), bid, ask, ..l.clone() }
+                Leg { con_id: l.con_id + 100, expiry: far(), bid, ask, ..l.clone() }
             })
             .collect();
         legs.extend(far);
@@ -2723,7 +2731,7 @@ mod tests {
             template,
             price: d("6700"),
             legs: calendar_chain(),
-            expiries: CalendarExpiries { short_put: NEAR.into(), long_put: FAR.into(), short_call: NEAR.into(), long_call: FAR.into() },
+            expiries: CalendarExpiries { short_put: near(), long_put: far(), short_call: near(), long_call: far() },
             market_open: false,
             underlying_outdated: false,
             test_trade: false,
@@ -2736,7 +2744,7 @@ mod tests {
         let out = select_calendar(&calendar_input(&t));
         assert_eq!(strikes(out.put.as_ref()), (Some(d("6675")), Some(d("6675"))), "{:?}", out.log);
         let put = out.put.as_ref().unwrap();
-        assert_eq!((put.short.as_ref().unwrap().expiry.as_str(), put.long.as_ref().unwrap().expiry.as_str()), (NEAR, FAR));
+        assert_eq!((put.short.as_ref().unwrap().expiry.as_str(), put.long.as_ref().unwrap().expiry.as_str()), (near().as_str(), far().as_str()));
         assert!(out.call.is_none());
         // Sold 2.50 (mid), bought 3.50: a debit of 1.00, shown as a negative price.
         assert_eq!(out.entry_price, Some(d("-1")));
@@ -2760,7 +2768,7 @@ mod tests {
         assert_eq!(out.entry_price, Some(d("-2")));
         // Without any far call quotes there is no double calendar.
         let mut input = calendar_input(&t);
-        input.legs.retain(|l| !(l.right == "C" && l.expiry == FAR));
+        input.legs.retain(|l| !(l.right == "C" && l.expiry == far()));
         let out = select_calendar(&input);
         assert!(out.entry_price.is_none(), "{:?}", out.log);
     }
@@ -2794,7 +2802,7 @@ mod tests {
     fn fewer_than_five_strikes_means_the_quotes_are_not_loaded_yet() {
         let t = calendar_template("PutCalendar");
         let mut input = calendar_input(&t);
-        input.legs.retain(|l| !(l.right == "P" && l.expiry == FAR && l.strike < d("6680")));
+        input.legs.retain(|l| !(l.right == "P" && l.expiry == far() && l.strike < d("6680")));
         let out = select_calendar(&input);
         assert!(out.entry_price.is_none() && out.log.iter().any(|l| l.contains("Fewer than 5 strikes")), "{:?}", out.log);
     }
@@ -2804,14 +2812,14 @@ mod tests {
         let t = calendar_template("PutCalendar");
         let mut input = calendar_input(&t);
         // Long 1 of the near 6675 put (the quirk: longs are compared with the sold strikes).
-        for l in input.legs.iter_mut().filter(|l| l.right == "P" && l.expiry == NEAR && l.strike == d("6675")) {
+        for l in input.legs.iter_mut().filter(|l| l.right == "P" && l.expiry == near() && l.strike == d("6675")) {
             l.position = Decimal::ONE;
         }
         let out = select_calendar(&input);
         assert_eq!(strikes(out.put.as_ref()).0, Some(d("6670")), "{:?}", out.log);
         let allowed = TradeTemplate { exit_flags: ExitSwitches { allow_strike_conflict: true, ..t.exit_flags }, ..t.clone() };
         let mut input = calendar_input(&allowed);
-        for l in input.legs.iter_mut().filter(|l| l.right == "P" && l.expiry == NEAR && l.strike == d("6675")) {
+        for l in input.legs.iter_mut().filter(|l| l.right == "P" && l.expiry == near() && l.strike == d("6675")) {
             l.position = Decimal::ONE;
         }
         assert_eq!(strikes(select_calendar(&input).put.as_ref()).0, Some(d("6675")));
@@ -2866,7 +2874,7 @@ mod tests {
         );
         assert_eq!(order.trades.len(), 1);
         let trade = &order.trades[0];
-        assert_eq!((trade.trade_type.as_str(), trade.qty, trade.legs.expiry.as_str()), ("PutCalendar", 2, NEAR));
+        assert_eq!((trade.trade_type.as_str(), trade.qty, trade.legs.expiry.as_str()), ("PutCalendar", 2, near().as_str()));
         assert!(trade.legs.short_put.is_some() && trade.legs.long_put.is_some() && trade.legs.short_call.is_none());
     }
 

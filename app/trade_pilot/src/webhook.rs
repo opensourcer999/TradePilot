@@ -7,6 +7,7 @@
 //! The server accepts one connection at a time, reads at most a few kilobytes with a short time limit, and takes at most
 //! five requests a second. It does nothing but parse and check: what a signal causes is decided by the app.
 
+use crate::http_error::{client, error_text};
 use serde::Deserialize;
 use std::fmt::Write as _;
 use std::fs;
@@ -308,10 +309,13 @@ pub fn send_test(config: &WebhookConfig, sent_at: chrono::DateTime<chrono::Utc>)
         config.instance
     );
     let url = format!("http://127.0.0.1:{}/signal", config.port);
-    match ureq::post(&url).timeout(Duration::from_secs(5)).set("Content-Type", "application/json").send_string(&body) {
-        Ok(response) => Ok(format!("{} {}", response.status(), response.status_text())),
-        Err(ureq::Error::Status(code, response)) => Err(format!("{code} {}", response.status_text())),
-        Err(error) => Err(error.to_string()),
+    let request = client(Duration::from_secs(5)).post(&url).config().http_status_as_error(false).build();
+    let status = request.header("Content-Type", "application/json").send(&body).map_err(|e| error_text(&e))?.status();
+    // `StatusCode` displays itself as the code with its name, `401 Unauthorized`.
+    if status.is_success() {
+        Ok(status.to_string())
+    } else {
+        Err(status.to_string())
     }
 }
 
@@ -370,6 +374,17 @@ mod tests {
 
     fn post(port: u16, path: &str, body: &str) -> String {
         answer(send(port, path, body))
+    }
+
+    #[test]
+    fn the_test_signal_reports_the_answer_of_the_receiver() {
+        let (server, _reports) = WebhookServer::start(&config(), fixed_now).unwrap();
+        let reachable = WebhookConfig { port: server.port(), ..config() };
+        let now = chrono::DateTime::from_timestamp(NOW, 0).unwrap();
+        assert_eq!(send_test(&reachable, now), Ok("200 OK".to_string()));
+        std::thread::sleep(MIN_GAP + Duration::from_millis(50));
+        let wrong = WebhookConfig { token: "wrong".into(), ..reachable };
+        assert_eq!(send_test(&wrong, now), Err("401 Unauthorized".to_string()));
     }
 
     #[test]

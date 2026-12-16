@@ -5,6 +5,7 @@ use super::{
     Session,
 };
 use super::{dte_text, mask_account, TwsCommand, GREEN_TXT, ORANGE_WARN, RED};
+use crate::strike_filter::{self, Missing, StrikeFilter};
 use crate::widgets::{PlasticRows, TableCell, TableColumn};
 use eframe::egui;
 
@@ -38,6 +39,7 @@ impl App {
                         quote
                             .last_update
                             .clone()
+                            .or_else(|| quote.refused.then(|| self.tr("No subscription (TWS 10168)", "Kein Abo (TWS 10168)").to_string()))
                             .or_else(|| {
                                 quote.history.as_ref().map(|(_, date)| {
                                     format!("{} ({} {})", self.tr("No live quote", "Kein Live-Kurs"), self.tr("close", "Schluss"), format_date(date))
@@ -382,31 +384,22 @@ impl App {
     pub(super) fn quotes_page(&mut self, ui: &mut egui::Ui) {
         self.quotes_toolbar(ui);
         ui.add_space(10.0);
-        let market_closed = self.market_session() != Session::Open;
-        let empty_text = if self.tws_cmd_sender.is_none() {
-            self.tr("Not connected to TWS.", "Nicht mit der TWS verbunden.")
-        } else if market_closed && self.chains.contracts.is_empty() {
-            self.tr("The US market is closed: no live option quotes.", "Die US-Börse ist geschlossen: keine Live-Optionskurse.")
-        } else if self.chains.contracts.is_empty() {
-            self.tr("Waiting for the option chain from TWS...", "Warte auf die Optionskette der TWS...")
-        } else {
-            self.tr("No active subscription.", "Kein aktives Abonnement.")
-        };
+        let shown = self.quotes_shown();
+        let empty_text = self.quotes_empty_text(&shown);
+        let shown = shown.unwrap_or_default();
+        self.quotes_view.shown_before = (self.quotes_view.symbol.clone(), self.quotes_view.expiry.clone(), shown.clone());
         let positions: Vec<(String, f64)> = self.positions.iter().map(|p| (p.contract_id.trim().to_string(), p.quantity)).collect();
         let mut puts: Vec<&OptionContract> = Vec::new();
         let mut calls: Vec<&OptionContract> = Vec::new();
-        for contract in &self.chains.contracts {
-            if contract.req_id.is_none() || contract.symbol != self.quotes_view.symbol || contract.expiry != self.quotes_view.expiry {
-                continue;
-            }
+        for contract in self.quotes_contracts().filter(|c| shown.iter().any(|s| (s - c.strike).abs() < 1e-6)) {
             match contract.right.as_str() {
                 "P" => puts.push(contract),
                 "C" => calls.push(contract),
                 _ => {}
             }
         }
-        // Puts by strike descending, calls ascending.
-        puts.sort_by(|a, b| b.strike.total_cmp(&a.strike));
+        // Both sides by strike ascending, the lowest at the top, so a put stands in the same line as the call of its strike.
+        puts.sort_by(|a, b| a.strike.total_cmp(&b.strike));
         calls.sort_by(|a, b| a.strike.total_cmp(&b.strike));
         let price = self.chains.price(&self.quotes_view.symbol);
         ui.columns(2, |columns| {
@@ -417,7 +410,7 @@ impl App {
                         let mut plastic = PlasticRows::default();
                         let grid = egui::Grid::new(format!("quotes_grid_{title}")).min_col_width(58.0).spacing([6.0, 4.0]).show(ui, |ui| {
                             plastic.row(ui, true);
-                            for h in ["Strike", "Bid", "Ask", "Position", "Delta", "Last", "Mark"] {
+                            for h in ["Strike", "Bid", "Ask", "Position", "Delta", "IV", "Last", "Mark"] {
                                 ui.label(RichText::new(h).strong().color(header_text()));
                             }
                             ui.end_row();
@@ -435,6 +428,7 @@ impl App {
                                     .map_or(String::new(), |(_, qty)| format!("{qty}"));
                                 ui.label(position);
                                 ui.label(contract.delta.map_or("-".to_string(), |d| format!("{d:.3}")));
+                                ui.label(contract.implied_vol.map_or("-".to_string(), |v| format!("{:.1} %", v * 100.0)));
                                 ui.label(contract.updated.clone().unwrap_or_default());
                                 ui.label(money(contract.mid()));
                                 ui.end_row();
@@ -443,16 +437,227 @@ impl App {
                         plastic.paint(ui, grid.response.rect, 4.0);
                         if rows.is_empty() {
                             ui.add_space(26.0);
-                            ui.vertical_centered(|ui| ui.label(RichText::new(empty_text).italics().color(muted_text())));
+                            ui.vertical_centered(|ui| ui.label(RichText::new(&empty_text).italics().color(muted_text())));
                             ui.add_space(26.0);
                         }
                     });
                 });
             }
         });
+        self.strike_filter_dialog(ui.ctx());
     }
 
-    /// The toolbar of the Quotes page: title, symbol, expiry and the buttons.
+    /// What the Quotes page says when it has no rows to show.
+    pub(super) fn quotes_empty_text(&self, shown: &Result<Vec<f64>, Missing>) -> String {
+        let de = self.german();
+        let symbol = &self.quotes_view.symbol;
+        if self.tws_cmd_sender.is_none() {
+            return self.tr("Not connected to TWS.", "Nicht mit der TWS verbunden.").to_string();
+        }
+        if self.quotes_contracts().next().is_none() {
+            let (symbol, expiry) = (&self.quotes_view.symbol, &self.quotes_view.expiry);
+            let asked = self.chains.quotes_lookups.iter().any(|(s, e)| s == symbol && e == expiry);
+            let pending = self.chains.pending_lookups.iter().any(|(_, s, e)| s == symbol && e == expiry);
+            if asked && !pending {
+                return self.tr("TWS sent no options for this expiry.", "Die TWS hat für diesen Verfallstermin keine Optionen geliefert.").to_string();
+            }
+            return if self.market_session() != Session::Open && self.chains.contracts.is_empty() {
+                self.tr("The US market is closed: no live option quotes.", "Die US-Börse ist geschlossen: keine Live-Optionskurse.").to_string()
+            } else {
+                self.tr("Waiting for the option chain from TWS...", "Warte auf die Optionskette der TWS...").to_string()
+            };
+        }
+        match shown {
+            Err(Missing::Price) if self.chains.underlying_refused(symbol) => {
+                if de {
+                    format!("Die TWS liefert keinen Kurs für {symbol}: Für diesen Index fehlt das Marktdaten-Abo (TWS 10168). Ohne Kurs lassen sich die Strikes nicht um den Kurs anordnen.")
+                } else {
+                    format!("TWS sends no price for {symbol}: the market data subscription for this index is missing (TWS 10168). Without a price the strikes cannot be laid out around it.")
+                }
+            }
+            Err(Missing::Price) => {
+                if de {
+                    format!("Warte auf den Kurs von {symbol}...")
+                } else {
+                    format!("Waiting for the price of {symbol}...")
+                }
+            }
+            Err(Missing::ImpliedVol) => self
+                .tr(
+                    "No implied volatility from TWS yet: the standard deviation cannot be worked out.",
+                    "Noch keine implizite Volatilität von der TWS: die Standardabweichung lässt sich nicht berechnen.",
+                )
+                .to_string(),
+            Ok(_) => self.tr("No strike selected.", "Kein Basispreis ausgewählt.").to_string(),
+        }
+    }
+
+    /// Looks up the chain of the symbol and expiry the Quotes page shows when it is not loaded, however that expiry was chosen (in
+    /// the list, or kept from the symbol shown before). Once per session: TWS may have no options for it.
+    pub(super) fn load_quotes_chain(&mut self) {
+        let key = (self.quotes_view.symbol.clone(), self.quotes_view.expiry.clone());
+        if key.0.is_empty() || key.1.is_empty() || self.tws_cmd_sender.is_none() || self.chains.quotes_lookups.contains(&key) {
+            return;
+        }
+        self.chains.quotes_lookups.push(key.clone());
+        self.request_chain_lookup(&key.0, &key.1);
+    }
+
+    /// The loaded options of the symbol and expiry the Quotes page shows.
+    fn quotes_contracts(&self) -> impl Iterator<Item = &OptionContract> {
+        let (symbol, expiry) = (&self.quotes_view.symbol, &self.quotes_view.expiry);
+        self.chains.contracts.iter().filter(move |c| c.symbol == *symbol && c.expiry == *expiry)
+    }
+
+    /// Every strike of the expiry shown, ascending, each once.
+    fn quotes_strikes(&self) -> Vec<f64> {
+        let mut strikes: Vec<f64> = self.quotes_contracts().map(|c| c.strike).collect();
+        strikes.sort_by(f64::total_cmp);
+        strikes.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        strikes
+    }
+
+    /// The strikes the Quotes page shows under its strike filter.
+    pub(super) fn quotes_shown(&self) -> Result<Vec<f64>, Missing> {
+        let price = self.chains.price(&self.quotes_view.symbol);
+        let one_std_dev = price.and_then(|price| {
+            let vols: Vec<(f64, f64)> = self.quotes_contracts().filter_map(|c| Some((c.strike, c.implied_vol?))).collect();
+            strike_filter::one_std_dev(price, strike_filter::at_the_money_vol(&vols, price)?, &self.quotes_view.expiry, self.clock.new_york())
+        });
+        strike_filter::shown_strikes(&self.quotes_view.filter(), &self.quotes_strikes(), price, one_std_dev, self.quotes_view.shown_before())
+    }
+
+    /// The options of the Quotes page that should have a market data line. Until TWS has sent an implied volatility for the
+    /// standard deviation filter, the two strikes at the money get lines: their computations carry it.
+    pub(super) fn quotes_shown_con_ids(&self) -> Vec<i32> {
+        let strikes = match self.quotes_shown() {
+            Ok(strikes) => strikes,
+            Err(Missing::ImpliedVol) => {
+                let price = self.chains.price(&self.quotes_view.symbol);
+                strike_filter::shown_strikes(&StrikeFilter::Nearest(2), &self.quotes_strikes(), price, None, &[]).unwrap_or_default()
+            }
+            Err(Missing::Price) => Vec::new(),
+        };
+        self.quotes_contracts().filter(|c| strikes.iter().any(|s| (s - c.strike).abs() < 1e-6)).map(|c| c.con_id).collect()
+    }
+
+    /// The expiries the Quotes page offers for its symbol: those TWS lists from today on and those loaded, ascending.
+    fn quotes_expiries(&self) -> Vec<String> {
+        let symbol = &self.quotes_view.symbol;
+        let today = self.clock.new_york_today();
+        let mut expiries = self.chains.expiries(symbol);
+        if let Some(lookup) = self.chains.expiry_lookups.iter().find(|l| l.symbol == *symbol) {
+            expiries.extend(lookup.expirations.iter().filter(|e| **e >= today).cloned());
+        }
+        expiries.sort();
+        expiries.dedup();
+        expiries
+    }
+
+    /// How the toolbar names the strike filter of the symbol shown.
+    fn strike_filter_text(&self) -> String {
+        let de = self.german();
+        let what = match self.quotes_view.filter() {
+            StrikeFilter::Nearest(count) => count.to_string(),
+            StrikeFilter::StdDevs(devs) => {
+                let devs = if de { format!("{devs}").replace('.', ",") } else { format!("{devs}") };
+                format!("{devs} {}", if de { "Std.-Abw." } else { "std. dev." })
+            }
+            StrikeFilter::Picked(picked) => format!("{} ({})", if de { "Auswahl" } else { "picked" }, picked.len()),
+            StrikeFilter::All => (if de { "alle" } else { "all" }).to_string(),
+        };
+        format!("{}: {what}", self.tr("Strikes", "Basispreise"))
+    }
+
+    /// The strike filter dialog of the Quotes page: a number of strikes around the price, a number of standard deviations, or
+    /// strikes ticked one by one.
+    fn strike_filter_dialog(&mut self, ctx: &egui::Context) {
+        if !self.quotes_view.filter_open {
+            return;
+        }
+        let before = self.quotes_view.filter();
+        let mut filter = before.clone();
+        let strikes = self.quotes_strikes();
+        let shown = self.quotes_shown().unwrap_or_default();
+        let mut open = true;
+        let mut close = false;
+        let title = format!("{} {}", self.tr("Strike filter", "Basispreise filtern"), self.quotes_view.symbol);
+        let (custom_count, custom_devs) = (&mut self.quotes_view.custom_count, &mut self.quotes_view.custom_devs);
+        let de = self.settings.lang == super::Lang::De;
+        let text = |en: &'static str, german: &'static str| if de { german } else { en };
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(text("Strikes", "Basispreise")).strong());
+                    for count in strike_filter::NEAREST_CHOICES {
+                        if ui.radio(filter == StrikeFilter::Nearest(count), count.to_string()).clicked() {
+                            filter = StrikeFilter::Nearest(count);
+                        }
+                    }
+                    let custom = matches!(filter, StrikeFilter::Nearest(n) if !strike_filter::NEAREST_CHOICES.contains(&n));
+                    ui.horizontal(|ui| {
+                        let clicked = ui.radio(custom, "").clicked();
+                        let typed = ui.add(egui::TextEdit::singleline(custom_count).desired_width(40.0)).changed();
+                        if clicked || typed {
+                            if let Some(count) = custom_count.trim().parse::<usize>().ok().filter(|n| *n > 0) {
+                                filter = StrikeFilter::Nearest(count);
+                            }
+                        }
+                    });
+                    if ui.radio(filter == StrikeFilter::All, text("All", "Alle")).clicked() {
+                        filter = StrikeFilter::All;
+                    }
+                });
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(text("Std. deviations", "Stand.-Abweichungen")).strong());
+                    for devs in strike_filter::STD_DEV_CHOICES {
+                        let label = if de { format!("{devs}").replace('.', ",") } else { format!("{devs}") };
+                        if ui.radio(filter == StrikeFilter::StdDevs(devs), label).clicked() {
+                            filter = StrikeFilter::StdDevs(devs);
+                        }
+                    }
+                    let custom = matches!(filter, StrikeFilter::StdDevs(d) if !strike_filter::STD_DEV_CHOICES.contains(&d));
+                    ui.horizontal(|ui| {
+                        let clicked = ui.radio(custom, "").clicked();
+                        let typed = ui.add(egui::TextEdit::singleline(custom_devs).desired_width(40.0)).changed();
+                        if clicked || typed {
+                            if let Some(devs) = custom_devs.trim().replace(',', ".").parse::<f64>().ok().filter(|d| d.is_finite() && *d > 0.0) {
+                                filter = StrikeFilter::StdDevs(devs);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(text("Multiple selection", "Mehrfachauswahl")).strong());
+                    let mut all = filter == StrikeFilter::All;
+                    if ui.checkbox(&mut all, text("All", "Alle")).changed() {
+                        filter = if all { StrikeFilter::All } else { StrikeFilter::Picked(Vec::new()) };
+                    }
+                    egui::ScrollArea::vertical().id_salt("strike_filter_list").max_height(260.0).show(ui, |ui| {
+                        for strike in &strikes {
+                            let mut ticked = shown.iter().any(|s| (s - strike).abs() < 1e-6);
+                            if ui.checkbox(&mut ticked, format_strike(*strike)).changed() {
+                                filter = strike_filter::toggle(&shown, *strike);
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            if ui.add(crate::widgets::MetalButton::new(text("Close", "Schließen"))).clicked() {
+                close = true;
+            }
+        });
+        self.quotes_view.filter_open = open && !close;
+        if filter != before {
+            self.quotes_view.set_filter(filter);
+            self.manage_chain_subscriptions(self.clock.instant(), true);
+        }
+    }
+
+    /// The toolbar of the Quotes page: title, symbol, expiry, the strike filter and the buttons.
     fn quotes_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading(RichText::new(self.tr("Quotes", "Kurse")).color(self.heading_color()));
@@ -463,7 +668,7 @@ impl App {
             if ui.add_enabled(connected, crate::widgets::MetalButton::new(self.tr("Refresh Quote Subscriptions", "Kurs-Abonnements aktualisieren"))).clicked() {
                 self.refresh_chain_subscriptions();
             }
-            // The symbol list: the configured ones (or the SPX default) - shown even before TWS
+            // The symbol list: SPX and the configured ones - shown even before TWS
             // has answered.
             let symbols: Vec<String> = if self.chains.symbols.is_empty() {
                 ChainSymbol::from_settings(&self.settings.symbol_configs).into_iter().map(|s| s.symbol).collect()
@@ -474,13 +679,17 @@ impl App {
                 self.quotes_view.symbol = symbols.first().cloned().unwrap_or_default();
             }
             crate::widgets::metal_combo(ui, |ui| {
-                egui::ComboBox::from_id_salt("quotes_symbol").selected_text(self.quotes_view.symbol.clone()).width(70.0).show_ui(ui, |ui| {
-                    for symbol in &symbols {
-                        ui.selectable_value(&mut self.quotes_view.symbol, symbol.clone(), symbol);
-                    }
-                })
+                // The list is as tall as its symbols, so none of them is hidden behind a scroll bar.
+                egui::ComboBox::from_id_salt("quotes_symbol").selected_text(self.quotes_view.symbol.clone()).width(70.0).height(f32::INFINITY).show_ui(
+                    ui,
+                    |ui| {
+                        for symbol in &symbols {
+                            ui.selectable_value(&mut self.quotes_view.symbol, symbol.clone(), symbol);
+                        }
+                    },
+                )
             });
-            let expiries = self.chains.expiries(&self.quotes_view.symbol);
+            let expiries = self.quotes_expiries();
             if !expiries.contains(&self.quotes_view.expiry) {
                 self.quotes_view.expiry = expiries.first().cloned().unwrap_or_default();
             }
@@ -488,12 +697,17 @@ impl App {
                 egui::ComboBox::from_id_salt("quotes_expiry")
                     .selected_text(if self.quotes_view.expiry.is_empty() { "-".to_string() } else { format_date(&self.quotes_view.expiry) })
                     .width(110.0)
+                    .height(320.0)
                     .show_ui(ui, |ui| {
                         for expiry in &expiries {
                             ui.selectable_value(&mut self.quotes_view.expiry, expiry.clone(), format_date(expiry));
                         }
                     })
             });
+            self.load_quotes_chain();
+            if ui.add(crate::widgets::MetalButton::new(self.strike_filter_text())).clicked() {
+                self.quotes_view.filter_open = !self.quotes_view.filter_open;
+            }
             if let Some(price) = self.chains.price(&self.quotes_view.symbol) {
                 ui.label(RichText::new(format!("{} {price:.2}", self.quotes_view.symbol)).strong());
             }

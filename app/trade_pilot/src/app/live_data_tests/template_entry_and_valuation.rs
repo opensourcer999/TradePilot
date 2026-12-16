@@ -1,6 +1,7 @@
 //! Template previews and orders, valuing and settling open trades, the market data warnings and the mode.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 #[test]
 fn template_preview_selects_strikes_from_the_live_chain_and_sends_nothing() {
@@ -21,6 +22,7 @@ fn template_preview_selects_strikes_from_the_live_chain_and_sends_nothing() {
             bid: Some(bid),
             ask: Some(ask),
             delta: Some(delta),
+            implied_vol: None,
             updated: None,
             updated_at: Some(Instant::now()),
         });
@@ -69,6 +71,7 @@ fn a_template_trade_is_confirmed_sent_as_a_bag_and_recorded_when_filled() {
             bid: Some(bid),
             ask: Some(ask),
             delta: Some(delta),
+            implied_vol: None,
             updated: None,
             updated_at: Some(Instant::now()),
         });
@@ -141,14 +144,14 @@ fn a_calendar_is_not_settled_at_its_near_expiration_but_its_unprotected_far_leg_
         profit_order_id: Some(22),
         ..stored_put_spread()
     });
-    app.settle_expired_trades(true, "20261113");
-    app.settle_expired_trades(true, "20261113");
+    app.settle_expired_trades(true, &expiry(-3));
+    app.settle_expired_trades(true, &expiry(-3));
     assert_eq!(app.trades_stored.first().map(|t| t.status.as_str()), Some("Open"), "the far leg lives on");
     let warnings: Vec<&String> = app.log_lines.iter().filter(|l| l.contains("WARNING: calendar SPX PutCalendar 6650 P")).collect();
     assert_eq!(warnings.len(), 1, "said once: {warnings:?}");
     assert!(warnings.iter().all(|l| l.contains("stop and profit target end with the day") && l.contains("NO stop")));
     // Another day's calendar is not named.
-    app.settle_expired_trades(true, "20261112");
+    app.settle_expired_trades(true, &expiry(-4));
     assert_eq!(app.log_lines.iter().filter(|l| l.contains("WARNING: calendar")).count(), 1);
 }
 
@@ -202,12 +205,12 @@ fn open_trades_are_valued_at_the_live_quotes_and_settle_at_the_close() {
 
     // Before the close, or on another day's expiry, nothing settles.
     app.chains.underlyings.push(Underlying { symbol: "SPX".into(), req_id: 1, price: Some(6645.0), price_at: Some(Instant::now()), chain_requested: true });
-    app.settle_expired_trades(false, "20261113");
-    app.settle_expired_trades(true, "20261112");
+    app.settle_expired_trades(false, &expiry(-3));
+    app.settle_expired_trades(true, &expiry(-4));
     assert_eq!(app.trades_stored.first().map(|t| t.status.as_str()), Some("Open"));
 
     // After the close SPX is 6645: the short put is 5 in the money -> PriceClose -5.
-    app.settle_expired_trades(true, "20261113");
+    app.settle_expired_trades(true, &expiry(-3));
     let settled = app.trades_stored.first().cloned().unwrap();
     assert_eq!((settled.status.as_str(), settled.price_close.map(|p| p.normalize().to_string()).as_deref()), ("Expired", Some("-5")));
     app.refresh_trades(Instant::now(), true);
@@ -229,7 +232,7 @@ fn open_trades_are_valued_at_the_live_quotes_and_settle_at_the_close() {
     app.ui_state.trade_filter = "Closed".into();
     assert_eq!(app.trade_row_views().len(), 1);
     // Settling again changes nothing.
-    app.settle_expired_trades(true, "20261113");
+    app.settle_expired_trades(true, &expiry(-3));
     assert_eq!(app.trades_stored.first().and_then(|t| t.price_close.map(|p| p.normalize().to_string())).as_deref(), Some("-5"));
 }
 
@@ -250,7 +253,7 @@ fn a_cancelled_confirmation_sends_nothing_and_a_tripped_kill_switch_still_blocks
     app.session.account_is_paper = Some(true);
     app.next_order_id = Some(1);
     app.instant.sec_type = "OPT".into();
-    app.instant.expiry = "20261113".into();
+    app.instant.expiry = expiry(-3);
     app.instant.strike = "7400".into();
     app.instant.qty = "1".into();
     app.instant.limit_price = "1.00".into();
@@ -288,7 +291,7 @@ fn a_complete_instant_order_contract_gets_its_mid_as_the_limit_price() {
     app.instant.symbol = "SPX".into();
     app.instant.right = "P".into();
     app.instant.order_type = "LMT".into();
-    app.instant.expiry = "20261113".into();
+    app.instant.expiry = expiry(-3);
     app.sync_instant_quote();
     assert!(drain(&commands).is_empty(), "no strike yet: nothing requested");
 
@@ -313,7 +316,7 @@ fn a_complete_instant_order_contract_gets_its_mid_as_the_limit_price() {
             contract.strike,
             contract.right.as_str()
         ),
-        ("SPX", "SPXW", "20261113", 7500.0, "P")
+        ("SPX", "SPXW", expiry(-3).as_str(), 7500.0, "P")
     );
 
     let tws = app.tws_sender.clone();
@@ -429,7 +432,7 @@ fn a_broken_data_farm_is_shown_until_it_is_ok_and_then_quotes_are_requested_agai
     let sent = drain(&commands);
     let cancelled: Vec<i32> = sent.iter().filter_map(|c| if let TwsCommand::CancelMarketData { req_id } = c { Some(*req_id) } else { None }).collect();
     assert_eq!(cancelled, old_ids, "every Live Data quote is requested again");
-    assert_eq!(requested_symbols(&sent).len(), 3);
+    assert_eq!(requested_symbols(&sent).len(), 4);
     assert!(app.quotes.iter().all(|q| !old_ids.contains(&q.req_id)), "under new ids");
 }
 
@@ -574,6 +577,40 @@ fn every_account_tws_ever_names_is_kept_for_the_checkbox_list_without_marking_se
 }
 
 #[test]
+fn no_log_line_shows_a_full_account_number() {
+    let (mut app, _commands) = connected_app();
+    app.link.trading_live = true;
+    app.settings.settings_ignore_accounts = "U1111111".to_string();
+    app.apply_managed_accounts(accounts(&["U1111111", "U2222222"]));
+    app.debug("order for account U2222222");
+    let lines: Vec<&String> = app.file_log_lines.iter().filter(|l| l.contains("managed accounts") || l.contains("order for")).collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].ends_with("TWS managed accounts: U222***2222 (ignored per Settings: U111***1111)"), "{}", lines[0]);
+    assert!(lines[1].ends_with("order for account U222***2222"), "{}", lines[1]);
+}
+
+#[test]
+fn the_log_line_of_a_template_order_tells_whether_it_was_transmitted() {
+    for (transmit, ending) in [(true, "(transmitted)"), (false, "(not transmitted: waits in TWS for review, no fill attempts)")] {
+        let (app, _commands) = app_with_a_sent_template_order(transmit);
+        let line = app.log_lines.iter().find(|l| l.contains("Open PutSpread OrderID:")).expect("the order is logged");
+        assert!(line.ends_with(ending), "{line}");
+    }
+}
+
+#[test]
+fn an_ignored_account_does_not_decide_whether_the_session_trades_on_paper() {
+    let (mut app, _commands) = connected_app();
+    app.session.account_is_paper = None;
+    app.settings.settings_ignore_accounts = "U1111111".to_string();
+    app.on_account_summary("U1111111".into(), "NetLiquidation".into(), "1000".into(), "USD".into());
+    assert_eq!(app.session.account_is_paper, None, "the ignored account is passed over");
+    app.on_account_summary("DU2222222".into(), "NetLiquidation".into(), "1000".into(), "USD".into());
+    assert_eq!(app.session.account_is_paper, Some(true));
+    assert!(app.log_lines.iter().any(|l| l.contains("Account DU2") && l.contains("is a paper account")), "{:?}", app.log_lines);
+}
+
+#[test]
 fn after_the_quick_attempts_a_silent_subscription_is_asked_for_again_every_ten_seconds_until_it_answers() {
     let (mut app, commands) = connected_app();
     app.request_live_data_once();
@@ -600,7 +637,7 @@ fn after_the_quick_attempts_a_silent_subscription_is_asked_for_again_every_ten_s
     // The log has the hint once and the slow retries only once a minute (every sixth request).
     let still = app.log_lines.iter().filter(|l| l.contains("Still no answer from TWS for VIX - asked again")).count();
     assert_eq!(still, 1);
-    assert_eq!(app.log_lines.iter().filter(|l| l.contains("asking again every 10s")).count(), 3, "one hint per silent subscription");
+    assert_eq!(app.log_lines.iter().filter(|l| l.contains("asking again every 10s")).count(), 4, "one hint per silent subscription");
     // An answer ends it.
     let id = quote(&app, "VIX").req_id;
     app.tws_sender.send(TwsEvent::MarketDataAck { ticker_id: id }).unwrap();

@@ -135,6 +135,7 @@ impl App {
             bid: Some(bid),
             ask: Some(ask),
             delta: Some(if right == "P" { -0.08 } else { 0.07 }),
+            implied_vol: None,
             updated: None,
             updated_at: Some(Instant::now()),
         };

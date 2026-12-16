@@ -392,6 +392,7 @@ fn finish_custom(input: &CustomInput<'_>, custom: CustomEntry, limits: (Decimal,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_days::expiry;
     use crate::trade_entry::WorkingSide;
 
     fn d(s: &str) -> Decimal {
@@ -429,7 +430,7 @@ mod tests {
         .enumerate()
         {
             let bid = d(ask) - d("0.10");
-            legs.push(leg(100 + i32::try_from(k).unwrap(), "P", strike, &bid.to_string(), ask, delta, "20261118"));
+            legs.push(leg(100 + i32::try_from(k).unwrap(), "P", strike, &bid.to_string(), ask, delta, &expiry(2)));
         }
         for (k, (strike, ask, delta)) in
             [("6700", "2.80", 0.28), ("6710", "2.00", 0.20), ("6720", "1.30", 0.14), ("6730", "0.80", 0.09), ("6740", "0.45", 0.05), ("6750", "0.25", 0.03)]
@@ -437,7 +438,7 @@ mod tests {
                 .enumerate()
         {
             let bid = d(ask) - d("0.10");
-            legs.push(leg(200 + i32::try_from(k).unwrap(), "C", strike, &bid.to_string(), ask, delta, "20261118"));
+            legs.push(leg(200 + i32::try_from(k).unwrap(), "C", strike, &bid.to_string(), ask, delta, &expiry(2)));
         }
         legs
     }
@@ -462,7 +463,7 @@ mod tests {
             price: d("6705"),
             open_price: Some(d("6700")),
             legs,
-            expiries: ["20261118".into(), "20261118".into(), "20261118".into(), "20261118".into()],
+            expiries: [expiry(2), expiry(2), expiry(2), expiry(2)],
             market_open: false,
             underlying_outdated: false,
             test_trade: false,
@@ -572,7 +573,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (right, strike, ratio, mid))| CustomLeg {
-                    leg: Leg { bid: d(mid), ask: d(mid), ..leg(i32::try_from(i).unwrap(), right, strike, mid, mid, 0.1, "20261118") },
+                    leg: Leg { bid: d(mid), ask: d(mid), ..leg(i32::try_from(i).unwrap(), right, strike, mid, mid, 0.1, &expiry(2)) },
                     ratio,
                 })
                 .collect(),

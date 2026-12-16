@@ -8,6 +8,21 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// The day the tests stand on (a Monday): every expiry in them is counted from it.
+fn test_day() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap()
+}
+
+/// The expiry `days` after the test day, as TWS writes it (yyyyMMdd).
+fn expiry(days: i64) -> String {
+    (test_day() + chrono::Duration::days(days)).format("%Y%m%d").to_string()
+}
+
+/// The same expiry as it stands in an OCC local symbol (yyMMdd).
+fn occ(days: i64) -> String {
+    (test_day() + chrono::Duration::days(days)).format("%y%m%d").to_string()
+}
+
 #[test]
 fn validates_configurable_tws_endpoint() {
     assert_eq!(parse_tws_endpoint(" 127.0.0.1 ", " 7497 ").unwrap(), ("127.0.0.1".into(), 7497));
@@ -43,15 +58,18 @@ fn parses_real_account_summary_and_position_messages() {
     assert_eq!(parsed.average_cost, Some(150.5));
     assert_eq!((parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier), ("", 0.0, "", None), "a stock has no option fields");
     // A short SPX put: its contract with the multiplier; TWS gives the average cost per contract (price x multiplier).
-    let option = ["61", "3", "DU123", "945737094", "SPX", "OPT", "20261123", "7155", "P", "100", "", "USD", "SPXW  261123P07155000", "SPXW", "-1", "185.5"]
-        .map(str::to_string);
+    let (expiry, local_symbol) = (expiry(7), format!("SPXW  {}P07155000", occ(7)));
+    let option =
+        ["61", "3", "DU123", "945737094", "SPX", "OPT", &expiry, "7155", "P", "100", "", "USD", &local_symbol, "SPXW", "-1", "185.5"].map(str::to_string);
     let parsed = parse_position(&option).unwrap().unwrap();
-    assert_eq!((parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier), ("20261123", 7155.0, "P", Some(100.0)));
+    assert_eq!((parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier), (expiry.as_str(), 7155.0, "P", Some(100.0)));
     assert_eq!((parsed.quantity, parsed.average_cost), (-1.0, Some(185.5)));
 }
 
 #[test]
 fn parses_a_real_execution_at_a_modern_server_version_with_no_wire_version_field() {
+    // Filled the day before the expiry.
+    let (expiry, local_symbol, time) = (expiry(4), format!("SPX   {}C06000000", occ(4)), format!("{}  15:30:00", self::expiry(3)));
     let fields = [
         "11",
         "9002",
@@ -59,16 +77,16 @@ fn parses_a_real_execution_at_a_modern_server_version_with_no_wire_version_field
         "12345",
         "SPX",
         "OPT",
-        "20260116",
+        &expiry,
         "6000",
         "C",
         "100",
         "CBOE",
         "USD",
-        "SPX   260116C06000000",
+        &local_symbol,
         "SPX",
         "0001f4a7.65abcdef.01.01",
-        "20260115  15:30:00",
+        &time,
         "DUR123456",
         "CBOE",
         "SLD",
@@ -90,7 +108,7 @@ fn parses_a_real_execution_at_a_modern_server_version_with_no_wire_version_field
     .map(str::to_string);
     let row = parse_execution_data(&fields, 200).unwrap();
     assert_eq!(row.account, "DUR123456");
-    assert_eq!(row.expiry, "20260116");
+    assert_eq!(row.expiry, expiry);
     assert_eq!(row.sec_type, "OPT");
     assert_eq!(row.right, "C");
     assert_eq!(row.strike, 6000.0);
@@ -111,25 +129,12 @@ fn parses_a_real_contract_data_message_and_recovers_the_con_id() {
 
 #[test]
 fn parses_an_option_contract_with_strike_right_expiry_and_trading_class() {
-    let fields = [
-        "10",
-        "7001",
-        "SPX",
-        "OPT",
-        "20261113 16:00 US/Central",
-        "20261113",
-        "6000",
-        "P",
-        "SMART",
-        "USD",
-        "SPXW  261113P06000000",
-        "SPXW",
-        "SPXW",
-        "812345678",
-    ]
-    .map(str::to_string);
+    let (expiry, local_symbol) = (expiry(4), format!("SPXW  {}P06000000", occ(4)));
+    let last_trade = format!("{expiry} 16:00 US/Central");
+    let fields =
+        ["10", "7001", "SPX", "OPT", &last_trade, &expiry, "6000", "P", "SMART", "USD", &local_symbol, "SPXW", "SPXW", "812345678"].map(str::to_string);
     let data = parse_contract_data(&fields, 200).unwrap();
-    assert_eq!((data.symbol.as_str(), data.sec_type.as_str(), data.expiry.as_str()), ("SPX", "OPT", "20261113"));
+    assert_eq!((data.symbol.as_str(), data.sec_type.as_str(), data.expiry.as_str()), ("SPX", "OPT", expiry.as_str()));
     assert_eq!((data.strike, data.right.as_str(), data.trading_class.as_str(), data.con_id), (6000.0, "P", "SPXW", 812_345_678));
 }
 
@@ -137,16 +142,17 @@ fn parses_an_option_contract_with_strike_right_expiry_and_trading_class() {
 fn parses_option_deltas_in_both_wire_shapes() {
     let split = |line: &str| line.split('|').map(str::to_string).collect::<Vec<_>>();
     // Server version >= 156: no version field, tickAttrib after the tick type.
-    assert_eq!(parse_option_delta(&split("21|7005|13|0|0.152|-0.1634|1.25|0|0.001|0.2|-0.5|6000"), 200), Some((7005, 13, Some(-0.1634))));
+    assert_eq!(parse_option_delta(&split("21|7005|13|0|0.152|-0.1634|1.25|0|0.001|0.2|-0.5|6000"), 200), Some((7005, 13, Some(-0.1634), Some(0.152))));
     // Below 156: leading version field, no tickAttrib.
-    assert_eq!(parse_option_delta(&split("21|6|7005|13|0.152|0.42|1.25|0"), 150), Some((7005, 13, Some(0.42))));
+    assert_eq!(parse_option_delta(&split("21|6|7005|13|0.152|0.42|1.25|0"), 150), Some((7005, 13, Some(0.42), Some(0.152))));
     // -2 = delta not computed.
-    assert_eq!(parse_option_delta(&split("21|7005|13|0|0.152|-2|1.25|0"), 200), Some((7005, 13, None)));
+    assert_eq!(parse_option_delta(&split("21|7005|13|0|0.152|-2|1.25|0"), 200), Some((7005, 13, None, Some(0.152))));
 }
 
 #[test]
 fn parses_a_real_security_definition_option_parameter_message() {
-    let fields = ["75", "9003", "SMART", "416904", "SPX", "100", "2", "20260116", "20260220", "2", "6000", "6100"].map(str::to_string);
+    let (near, far) = (expiry(4), expiry(39));
+    let fields = ["75", "9003", "SMART", "416904", "SPX", "100", "2", &near, &far, "2", "6000", "6100"].map(str::to_string);
     let event = parse_security_definition_option_parameter(&fields).unwrap();
     let TwsEvent::OptionParams { req_id, exchange, underlying_con_id, trading_class, multiplier, expirations, strikes } = event else {
         panic!("expected TwsEvent::OptionParams");
@@ -156,7 +162,7 @@ fn parses_a_real_security_definition_option_parameter_message() {
     assert_eq!(underlying_con_id, 416_904);
     assert_eq!(trading_class, "SPX");
     assert_eq!(multiplier, "100");
-    assert_eq!(expirations, vec!["20260116".to_string(), "20260220".to_string()]);
+    assert_eq!(expirations, vec![near, far]);
     assert_eq!(strikes, vec![6000.0, 6100.0]);
 }
 
@@ -605,7 +611,7 @@ fn live_tws_daily_bars_give_the_last_close_of_the_indices() {
 /// Sends ONE order: a SPX 5000 call (deep in the money) limit buy at 0.05 (far below the market, cannot fill) on the paper
 /// account, re-prices it with the same id (like the fill attempts do), then cancels it.
 /// Refuses to run unless TWS reports a DU account. Run only with the user's consent:
-/// `cargo test -p broker live_tws_order_can_be -- --ignored --nocapture` (TWS on 7497, client 80).
+/// `LIVE_TWS_EXPIRY=yyyyMMdd cargo test -p broker live_tws_order_can_be -- --ignored --nocapture` (TWS on 7497, client 80).
 #[test]
 #[ignore = "sends an order to a paper account on a running TWS"]
 fn live_tws_order_can_be_repriced_and_cancelled() {
@@ -633,7 +639,7 @@ fn live_tws_order_can_be_repriced_and_cancelled() {
     let contract = IbContract {
         symbol: "SPX".into(),
         sec_type: "OPT".into(),
-        last_trade_date_or_contract_month: "20261120".into(),
+        last_trade_date_or_contract_month: std::env::var("LIVE_TWS_EXPIRY").expect("set LIVE_TWS_EXPIRY=yyyyMMdd (a weekday expiry)"),
         strike: 5000.0,
         right: "C".into(),
         multiplier: "100".into(),
@@ -766,7 +772,7 @@ fn live_tws_spx_chain_delivers_contracts_quotes_and_deltas() {
                     _ => {}
                 }
             }
-            Ok(TwsEvent::OptionDelta { ticker_id, tick_type: 13 | 83, delta: Some(delta) }) if ticker_id >= 8100 => {
+            Ok(TwsEvent::OptionDelta { ticker_id, tick_type: 13 | 83, delta: Some(delta), .. }) if ticker_id >= 8100 => {
                 quotes.entry(ticker_id).or_default().2 = Some(delta);
             }
             Ok(TwsEvent::Log(line)) if line.contains("reqId 81") => eprintln!("TWS: {line}"),
@@ -913,7 +919,7 @@ fn place_order_omits_the_version_field_once_server_is_modern_enough() {
     let contract = IbContract {
         symbol: "SPX".into(),
         sec_type: "OPT".into(),
-        last_trade_date_or_contract_month: "20261120".into(),
+        last_trade_date_or_contract_month: expiry(4),
         strike: 6000.0,
         right: "C".into(),
         exchange: "SMART".into(),
@@ -1182,6 +1188,30 @@ fn the_first_open_order_and_portfolio_message_of_a_session_are_logged_as_tws_sen
 }
 
 #[test]
+fn the_first_option_computation_of_each_tick_type_is_logged_as_tws_sent_it() {
+    crate::connection::RAW_OPTION_COMPUTATION_LOGGED.lock().unwrap().clear();
+    let (sender, receiver) = mpsc::channel();
+    let bid = ["21", "7001", "10", "0", "0.21", "-0.17"].map(String::from).to_vec();
+    let model = ["21", "7001", "13", "0", "0.2", "-0.18"].map(String::from).to_vec();
+    for _ in 0..2 {
+        crate::connection::handle_incoming_message(&bid, 200, 1, &sender).unwrap();
+        crate::connection::handle_incoming_message(&model, 200, 1, &sender).unwrap();
+    }
+    let raw: Vec<String> = receiver
+        .try_iter()
+        .filter_map(|e| if let TwsEvent::Log(line) = e { Some(line) } else { None })
+        .filter(|l| l.contains("tickOptionComputation"))
+        .collect();
+    assert_eq!(
+        raw,
+        [
+            "TWS raw tickOptionComputation message, tick type 10 (to check the fields TradePilot reads): 21|7001|10|0|0.21|-0.17",
+            "TWS raw tickOptionComputation message, tick type 13 (to check the fields TradePilot reads): 21|7001|13|0|0.2|-0.18"
+        ]
+    );
+}
+
+#[test]
 fn the_current_time_of_tws_is_read_as_the_ib_client_reads_it() {
     // IB's client: `currentTime` is 49, version, then the time in seconds since 1970 (`CurrentTimeEvent`).
     assert_eq!((OUT_REQ_CURRENT_TIME, IN_CURRENT_TIME), (49, 49));
@@ -1236,19 +1266,20 @@ fn the_portfolio_is_asked_for_by_account_and_each_position_read_with_the_values_
     let fields = |values: &[&str]| values.iter().map(std::string::ToString::to_string).collect::<Vec<String>>();
     // A short SPX put (message version 8): contract, then position, market price, market value, average cost, unrealized and
     // realized profit, account.
+    let (put_expiry, put_symbol, bill_maturity) = (expiry(32), format!("SPXW  {}P06950000", occ(32)), expiry(60));
     let put = [
         "7",
         "8",
         "945737094",
         "SPX",
         "OPT",
-        "20261218",
+        &put_expiry,
         "6950",
         "P",
         "100",
         "",
         "USD",
-        "SPXW  261218P06950000",
+        &put_symbol,
         "SPXW",
         "-1",
         "61.2",
@@ -1263,7 +1294,7 @@ fn the_portfolio_is_asked_for_by_account_and_each_position_read_with_the_values_
     assert_eq!((row.market_price, row.market_value, row.average_cost, row.unrealized_pnl), (61.2, -6120.0, 7556.37, 1436.37));
     // A treasury bill: no option fields, the same places.
     let bill =
-        ["7", "8", "1234", "US-T", "BILL", "20270115", "0", "", "", "", "USD", "912797XX1", "", "10", "99.1", "991", "980.43", "10.57", "0", "DU1234567"];
+        ["7", "8", "1234", "US-T", "BILL", &bill_maturity, "0", "", "", "", "USD", "912797XX1", "", "10", "99.1", "991", "980.43", "10.57", "0", "DU1234567"];
     assert_eq!(parse_portfolio_value(&fields(&bill)).map(|r| (r.market_value, r.unrealized_pnl)), Some((991.0, 10.57)));
     // An older version leaves fields out; a garbled number is not read: nothing rather than shifted values.
     let mut old = put;
@@ -1319,19 +1350,20 @@ fn the_head_of_an_open_order_gives_its_contract_and_its_prices_for_every_server_
     assert_eq!((info.account.as_str(), info.order_ref.as_str(), info.client_id, info.perm_id), ("DU1234567", "TraPi-11 (SL)", 0, 123));
 
     // A limit order of one option; an empty aux price is none as well.
+    let (target_expiry, target_symbol) = (expiry(7), format!("SPXW  {}P07155000", occ(7)));
     let option_target = [
         "5",
         "12",
         "945737094",
         "SPX",
         "OPT",
-        "20261123",
+        &target_expiry,
         "7155",
         "P",
         "100",
         "SMART",
         "USD",
-        "SPXW  261123P07155000",
+        &target_symbol,
         "SPXW",
         "BUY",
         "2",
@@ -1349,7 +1381,7 @@ fn the_head_of_an_open_order_gives_its_contract_and_its_prices_for_every_server_
     ];
     let info = parse_open_order(&fields(&option_target), 200).unwrap();
     assert_eq!((info.client_id, info.perm_id), (1, 456), "clientId and permId follow orderRef");
-    assert_eq!((info.con_id, info.expiry.as_str(), info.strike, info.right.as_str()), (945_737_094, "20261123", 7155.0, "P"));
+    assert_eq!((info.con_id, info.expiry.as_str(), info.strike, info.right.as_str()), (945_737_094, target_expiry.as_str(), 7155.0, "P"));
     assert_eq!((info.total_quantity, info.limit_price, info.aux_price, info.oca_group.as_str()), (2.0, Some(0.2), None, ""));
 
     // Below server version 145 the message version comes first: from 32 on the same head follows.
@@ -1400,7 +1432,8 @@ fn cancel_order_drops_the_legacy_version_field_at_192() {
 /// An `openOrder` of server version 200 for a limit order of one option, placed by `client_id` (fields as `IBApi.EDecoder.OpenOrderEvent`
 /// reads them, up to permId).
 fn open_order_of_client(order_id: &str, client_id: &str) -> Vec<String> {
-    let head = ["5", order_id, "945737094", "SPX", "OPT", "20261123", "7155", "P", "100", "SMART", "USD", "SPXW  261123P07155000", "SPXW"];
+    let (expiry, local_symbol) = (expiry(7), format!("SPXW  {}P07155000", occ(7)));
+    let head = ["5", order_id, "945737094", "SPX", "OPT", &expiry, "7155", "P", "100", "SMART", "USD", &local_symbol, "SPXW"];
     let order = ["SELL", "1", "STP", "", "4.5", "GTC", "", "DU1234567", "O", "0", "", client_id, "987654"];
     head.iter().chain(order.iter()).map(std::string::ToString::to_string).collect()
 }
@@ -1443,12 +1476,18 @@ fn all_open_orders_are_asked_for_with_their_own_message_id() {
 }
 
 /// An `openOrder` from a real paper-account session (server version 200, 2026-11-26): a limit order entered by hand in TWS. The account
-/// and the TWS user name are replaced by dummies; everything else is as TWS sent it.
-const MANUAL_TWS_ORDER: &str = "5|0|676632085|INTC|OPT|20261218|55|P|100|SMART|USD|INTC  261218P00055000|INTC|SELL|1|LMT|0.05|0.0|GTC||DU1234567||0||0|622296617|0|0|0||622296617.3/DU1234567/100|||||||||0||-1|0||||||2147483647|0|0|0||3|0|0||0|0||0|Keine||0||||?|0|0||0|0||||||0|0|0|2147483647|2147483647|||0||IB|0|0||0|0|PreSubmitted|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308||||||1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|-9223372036854775808||0||0|0|0|Keine|1.7976931348623157E308|3.3499999999999996|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|0||||0|1|0|0|1|||0|||||||0||0||2147483647|tester-paper|0|";
+/// and the TWS user name are replaced by dummies, the expiry is counted from the test day (`manual_tws_order`); everything else is as
+/// TWS sent it.
+const MANUAL_TWS_ORDER: &str = "5|0|676632085|INTC|OPT|{expiry}|55|P|100|SMART|USD|INTC  {occ}P00055000|INTC|SELL|1|LMT|0.05|0.0|GTC||DU1234567||0||0|622296617|0|0|0||622296617.3/DU1234567/100|||||||||0||-1|0||||||2147483647|0|0|0||3|0|0||0|0||0|Keine||0||||?|0|0||0|0||||||0|0|0|2147483647|2147483647|||0||IB|0|0||0|0|PreSubmitted|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308||||||1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|-9223372036854775808||0||0|0|0|Keine|1.7976931348623157E308|3.3499999999999996|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|1.7976931348623157E308|0||||0|1|0|0|1|||0|||||||0||0||2147483647|tester-paper|0|";
+
+/// The fields of `MANUAL_TWS_ORDER`, its option expiring 32 days after the test day.
+fn manual_tws_order() -> Vec<String> {
+    MANUAL_TWS_ORDER.replace("{expiry}", &expiry(32)).replace("{occ}", &occ(32)).split('|').map(String::from).collect()
+}
 
 #[test]
 fn an_order_entered_by_hand_in_tws_comes_from_client_0_with_order_id_0_and_its_perm_id() {
-    let fields: Vec<String> = MANUAL_TWS_ORDER.split('|').map(String::from).collect();
+    let fields = manual_tws_order();
     let info = parse_open_order(&fields, 200).unwrap();
     assert_eq!((info.order_id, info.client_id, info.perm_id), (0, 0, 622_296_617));
     assert_eq!((info.con_id, info.symbol.as_str(), info.action.as_str(), info.order_type.as_str()), (676_632_085, "INTC", "SELL", "LMT"));
@@ -1468,7 +1507,7 @@ fn an_order_entered_by_hand_in_tws_comes_from_client_0_with_order_id_0_and_its_p
 
 #[test]
 fn the_combo_legs_of_an_open_order_are_found_behind_the_fields_before_them() {
-    let fields: Vec<String> = MANUAL_TWS_ORDER.split('|').map(String::from).collect();
+    let fields = manual_tws_order();
     // The German TWS sends the delta-neutral order type as "Keine", not empty: the eight delta-neutral fields follow, then the count
     // of legs (0) at field 78 and of order combo legs (0) at 79; the smart combo routing count (0) and the scale sizes (the largest
     // int) come after them.
@@ -1509,7 +1548,7 @@ fn the_combo_legs_of_an_open_order_are_found_behind_the_fields_before_them() {
 
 #[test]
 fn the_stop_price_of_a_trailing_stop_is_read_after_the_reference_price_type() {
-    let fields: Vec<String> = MANUAL_TWS_ORDER.split('|').map(String::from).collect();
+    let fields = manual_tws_order();
     // A limit order has none: TWS leaves field 73 (after "Keine", its eight fields, continuousUpdate and referencePriceType) empty.
     assert_eq!(fields[73], "");
     assert_eq!(parse_open_order(&fields, 200).unwrap().trail_stop_price, None);

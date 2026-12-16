@@ -169,11 +169,12 @@ impl App {
         }
         self.count_entry_sent();
         self.log(&format!(
-            "Open {} OrderID:{order_id} Price: {} Qty: {} Account: {}",
+            "Open {} OrderID:{order_id} Price: {} Qty: {} Account: {} ({})",
             entry.trades.first().map_or("", |t| t.trade_type.as_str()),
             entry.limit.normalize(),
             entry.qty,
             mask_account(&format!("IB:{}", order.account)),
+            if order.handling.transmit { "transmitted" } else { "not transmitted: waits in TWS for review, no fill attempts" },
         ));
         self.instant.template_status = Some(format!("#{order_id}: {}", self.tr("sent to TWS", "an die TWS gesendet")));
         self.template.orders.push(SentTemplateOrder {

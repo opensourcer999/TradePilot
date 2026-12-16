@@ -412,6 +412,8 @@ pub enum TwsEvent {
         tick_type: i32,
         /// The model delta, when TWS has one.
         delta: Option<f64>,
+        /// The implied volatility (0.2 = 20 % a year), when TWS has one.
+        implied_vol: Option<f64>,
     },
     /// One real `IBApi.EWrapper.securityDefinitionOptionParameter` callback - TWS sends one of
     /// these per exchange the underlying's options trade on, so a full response is normally

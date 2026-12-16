@@ -1,6 +1,7 @@
 //! Market data lines, live data, quotes that stay silent, keeping the connection and the accounts.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 /// The option lines leave room for every other line: the underlying, the Instant Order quote and
 /// the reserve. When TWS still refuses one (101, its own windows use lines too), that option is
@@ -16,12 +17,13 @@ fn the_option_lines_stay_inside_the_market_data_limit_and_shrink_when_tws_refuse
             symbol: "SPX".into(),
             right: "P".into(),
             strike: 6600.0 + f64::from(strike),
-            expiry: "20261118".into(),
+            expiry: expiry(2),
             local_symbol: String::new(),
             req_id: None,
             bid: None,
             ask: None,
             delta: None,
+            implied_vol: None,
             updated: None,
             updated_at: None,
         });
@@ -54,31 +56,32 @@ fn market_data_requests_that_cannot_be_handed_over_are_logged() {
     drop(commands);
     app.request_live_data_once();
     let line = app.log_lines.iter().find(|l| l.contains("NOT sent")).cloned().unwrap_or_default();
-    assert!(line.contains("WARNING: 4 TWS request(s) NOT sent (request live data once)"), "{line}");
+    assert!(line.contains("WARNING: 5 TWS request(s) NOT sent (request live data once)"), "{line}");
     assert!(line.contains("the connection to TWS has ended"), "{line}");
 }
 
 #[test]
-fn live_data_requests_spx_vix_and_vix9d_as_cboe_indices_and_shows_a_row_for_each() {
+fn live_data_requests_its_indices_on_their_exchanges_and_shows_a_row_for_each() {
     let (mut app, commands) = connected_app();
     app.request_live_data_once();
 
     let labels: Vec<&str> = app.quotes.iter().map(|q| q.label.as_str()).collect();
-    assert_eq!(labels, ["SPX", "VIX", "VIX9D"]);
+    assert_eq!(labels, ["SPX", "VIX", "VIX9D", "DAX"]);
 
     let sent = drain(&commands);
     let requested = requested_symbols(&sent);
-    assert_eq!(requested.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["SPX", "VIX", "VIX9D"]);
+    assert_eq!(requested.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["SPX", "VIX", "VIX9D", "DAX"]);
     for command in &sent {
         if let TwsCommand::RequestMarketData { req_id, contract } = command {
-            assert_eq!((contract.sec_type.as_str(), contract.exchange.as_str(), contract.currency.as_str()), ("IND", "CBOE", "USD"));
+            let market = if contract.symbol == "DAX" { ("IND", "EUREX", "EUR") } else { ("IND", "CBOE", "USD") };
+            assert_eq!((contract.sec_type.as_str(), contract.exchange.as_str(), contract.currency.as_str()), market);
             assert_eq!(quote(&app, &contract.symbol).req_id, *req_id, "row and request must share the ticker id");
         }
     }
     let mut ids: Vec<i32> = requested.iter().map(|(id, _)| *id).collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 3, "every symbol needs its own ticker id");
+    assert_eq!(ids.len(), 4, "every symbol needs its own ticker id");
 }
 
 #[test]
@@ -86,8 +89,8 @@ fn live_data_is_requested_only_once_per_session() {
     let (mut app, commands) = connected_app();
     app.request_live_data_once();
     app.request_live_data_once();
-    assert_eq!(app.quotes.len(), 3);
-    assert_eq!(requested_symbols(&drain(&commands)).len(), 3);
+    assert_eq!(app.quotes.len(), 4);
+    assert_eq!(requested_symbols(&drain(&commands)).len(), 4);
 }
 
 #[test]
@@ -296,7 +299,7 @@ fn a_symbol_without_any_tick_shows_its_last_daily_close_until_a_real_tick_arrive
         .collect();
     assert_eq!(
         asked.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(),
-        ["SPX", "VIX"],
+        ["SPX", "VIX", "DAX"],
         "VIX9D already has a real price; being acknowledged alone is not one"
     );
     app.request_unanswered_history(start + QUOTE_ACK_TIMEOUT * 3);
@@ -365,7 +368,7 @@ fn the_daily_close_is_asked_for_right_after_the_first_timeout_not_after_the_last
     drain(&commands);
     app.request_unanswered_history(start + QUOTE_ACK_TIMEOUT);
     let asked = drain(&commands).iter().filter(|c| matches!(c, TwsCommand::RequestDailyBars { .. })).count();
-    assert_eq!(asked, 3, "all three unanswered symbols, right after the first retry");
+    assert_eq!(asked, 4, "all four unanswered symbols, right after the first retry");
 }
 
 #[test]
@@ -395,6 +398,28 @@ fn silent_subscriptions_are_not_re_requested_while_the_market_is_closed() {
 }
 
 #[test]
+fn a_quote_tws_refuses_for_a_missing_subscription_is_not_asked_for_again_and_says_why() {
+    let (mut app, commands) = connected_app();
+    app.request_live_data_once();
+    drain(&commands);
+    let dax_id = quote(&app, "DAX").req_id;
+    app.tws_sender
+        .send(TwsEvent::RequestError {
+            req_id: dax_id,
+            code: 10168,
+            message: "Requested market data is not subscribed. Delayed market data is not enabled".into(),
+        })
+        .unwrap();
+    app.poll_tws();
+    assert!(quote(&app, "DAX").refused);
+    let start = quote(&app, "DAX").requested_at;
+    app.retry_unanswered_quotes(start + QUOTE_ACK_TIMEOUT, true);
+    let re_requested = requested_symbols(&drain(&commands));
+    assert!(!re_requested.iter().any(|(_, s)| s == "DAX"), "{re_requested:?}");
+    assert_eq!(quote(&app, "DAX").req_id, dax_id);
+}
+
+#[test]
 fn a_subscription_tws_never_answers_is_re_requested_under_a_new_id() {
     // Reproduces the real session: TWS answered SPX (tickReqParams/tickString) but sent
     // nothing at all for VIX and VIX9D.
@@ -404,6 +429,7 @@ fn a_subscription_tws_never_answers_is_re_requested_under_a_new_id() {
     let spx_id = quote(&app, "SPX").req_id;
     let old_vix_id = quote(&app, "VIX").req_id;
     let old_vix9d_id = quote(&app, "VIX9D").req_id;
+    let old_dax_id = quote(&app, "DAX").req_id;
     app.tws_sender.send(TwsEvent::MarketDataAck { ticker_id: spx_id }).unwrap();
     app.poll_tws();
 
@@ -421,9 +447,9 @@ fn a_subscription_tws_never_answers_is_re_requested_under_a_new_id() {
             _ => None,
         })
         .collect();
-    assert_eq!(cancelled, [old_vix_id, old_vix9d_id]);
+    assert_eq!(cancelled, [old_vix_id, old_vix9d_id, old_dax_id]);
     let re_requested = requested_symbols(&sent);
-    assert_eq!(re_requested.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["VIX", "VIX9D"]);
+    assert_eq!(re_requested.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>(), ["VIX", "VIX9D", "DAX"]);
     assert_eq!(quote(&app, "SPX").req_id, spx_id, "an answered subscription is left alone");
     assert_ne!(quote(&app, "VIX").req_id, old_vix_id);
     assert_eq!(quote(&app, "VIX").req_id, re_requested[0].0);
@@ -551,4 +577,217 @@ fn quotes_of_the_estimate_refused_by_tws_switch_the_estimate_off_without_a_marke
     assert!(app.log_lines.iter().any(|line| line.contains("estimate is off for this session")));
     app.request_estimate_quote();
     assert!(drain(&commands).is_empty(), "not asked for again in this session");
+}
+
+/// A symbol saved or deleted in Settings > Market Data while TWS is connected takes effect at once, and only for that symbol: SPX keeps
+/// its lines, a new symbol gets its underlying asked for, a removed one has its lines cancelled. A line TWS refused (10168) is not
+/// cancelled, TWS would answer 300 "Can't find `EId`".
+#[test]
+fn a_changed_symbol_configuration_reloads_only_the_changed_symbols() {
+    let (mut app, commands) = connected_app();
+    app.start_option_chains();
+    app.chains.contracts.push(crate::option_chain::OptionContract {
+        con_id: 1000,
+        symbol: "SPX".into(),
+        right: "P".into(),
+        strike: 6600.0,
+        expiry: expiry(0),
+        local_symbol: String::new(),
+        req_id: Some(77),
+        bid: Some(1.0),
+        ask: Some(1.1),
+        delta: None,
+        implied_vol: None,
+        updated: None,
+        updated_at: None,
+    });
+    drain(&commands);
+    // Nothing changed: nothing is cancelled or asked for again.
+    app.follow_symbol_configs();
+    assert!(drain(&commands).is_empty());
+
+    let config = |symbol: &str| crate::storage::SymbolConfig { symbol: symbol.into() };
+    let cancelled = |sent: &[TwsCommand]| {
+        sent.iter().filter_map(|c| if let TwsCommand::CancelMarketData { req_id } = c { Some(*req_id) } else { None }).collect::<Vec<_>>()
+    };
+    let asked = |sent: &[TwsCommand]| {
+        sent.iter()
+            .filter_map(|c| if let TwsCommand::RequestMarketData { contract, .. } = c { Some(contract.symbol.clone()) } else { None })
+            .collect::<Vec<_>>()
+    };
+
+    app.settings.symbol_configs = vec![config("INTC"), config("DAX")];
+    app.follow_symbol_configs();
+    let sent = drain(&commands);
+    assert_eq!(cancelled(&sent), Vec::<i32>::new(), "SPX did not change");
+    assert_eq!(asked(&sent), ["INTC", "DAX"]);
+    assert_eq!(app.chains.contracts.len(), 1, "the SPX chain stays");
+    assert_eq!(app.chains.symbols.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(), ["SPX", "INTC", "DAX"]);
+
+    let intc = app.chains.underlyings.iter().find(|u| u.symbol == "INTC").unwrap().req_id;
+    let dax = app.chains.underlyings.iter().find(|u| u.symbol == "DAX").unwrap().req_id;
+    app.tws_sender.send(TwsEvent::RequestError { req_id: dax, code: 10168, message: "Requested market data is not subscribed.".into() }).unwrap();
+    app.poll_tws();
+    app.settings.symbol_configs.clear();
+    app.follow_symbol_configs();
+    let sent = drain(&commands);
+    assert_eq!(cancelled(&sent), [intc], "the refused DAX line is not cancelled");
+    assert_eq!(asked(&sent), Vec::<String>::new());
+    assert_eq!(app.chains.symbols.iter().map(|s| s.symbol.as_str()).collect::<Vec<_>>(), ["SPX"]);
+}
+
+/// Saving a symbol writes only the symbol list: the other unsaved changes of the Settings page stay unsaved.
+#[test]
+fn saving_a_symbol_saves_the_symbol_list_and_leaves_the_other_changes_unsaved() {
+    let (mut app, _commands) = connected_app();
+    app.settings_saved = app.current_settings();
+    app.settings.risk_max_daily_loss = "12345".to_string();
+    app.settings.symbol_configs.push(crate::storage::SymbolConfig { symbol: "SPY".into() });
+    app.save_symbol_configs();
+    assert!(app.settings_saved.symbol_configs == app.settings.symbol_configs);
+    assert_ne!(app.settings_saved.risk_max_daily_loss, "12345", "not saved with the symbols");
+    assert!(app.settings_dirty(), "the other change is still unsaved");
+    assert!(app.file_log_lines.iter().any(|l| l.ends_with("Settings saved: market data symbols SPY")));
+}
+
+/// Subscribed options that all lack a delta for two minutes in an open session are reported once as a warning, and their return
+/// once as information. A young session to TWS is not judged.
+#[test]
+fn options_that_all_lack_a_delta_for_two_minutes_are_reported_and_their_return_too() {
+    let (mut app, _commands) = connected_app();
+    app.chains.symbols = ChainSymbol::from_settings(&[]);
+    app.chains.underlyings.push(Underlying { symbol: "SPX".into(), req_id: 1, price: Some(6700.0), price_at: Some(Instant::now()), chain_requested: true });
+    app.chains.contracts.push(crate::option_chain::OptionContract {
+        con_id: 1000,
+        symbol: "SPX".into(),
+        right: "P".into(),
+        strike: 6600.0,
+        expiry: expiry(0),
+        local_symbol: String::new(),
+        req_id: Some(77),
+        bid: Some(1.0),
+        ask: Some(1.1),
+        delta: None,
+        implied_vol: None,
+        updated: None,
+        updated_at: None,
+    });
+    let start = Instant::now();
+    app.session.connected_at = Some(start);
+    let warnings = |app: &App| app.file_log_lines.iter().filter(|l| l.contains("Market data")).cloned().collect::<Vec<_>>();
+    app.check_expected_data(start + Duration::from_secs(30));
+    assert!(warnings(&app).is_empty(), "the session is too young to judge");
+
+    let later = start + Duration::from_secs(200);
+    app.check_expected_data(later);
+    app.check_expected_data(later + Duration::from_secs(60));
+    assert!(warnings(&app).is_empty(), "missing for one minute only");
+    app.check_expected_data(later + Duration::from_secs(121));
+    app.check_expected_data(later + Duration::from_secs(122));
+    let lines = warnings(&app);
+    assert_eq!(lines.len(), 1, "reported once: {lines:?}");
+    assert!(lines[0].ends_with("WARN WARNING: Market data missing for 2 minutes: SPX: none of the 1 subscribed options has a delta from TWS"), "{}", lines[0]);
+
+    app.chains.on_delta(77, 13, Some(-0.2), None);
+    app.check_expected_data(later + Duration::from_secs(130));
+    let lines = warnings(&app);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[1].ends_with("INFO Market data no longer missing: SPX: none of the 1 subscribed options has a delta from TWS"), "{}", lines[1]);
+}
+
+/// A configured symbol has its expiries looked up from TWS once (the underlying's contract id, then the expiries and strikes), and
+/// the nearest expiry from today on is loaded.
+#[test]
+fn a_configured_symbol_has_its_expiries_looked_up_and_the_nearest_loaded() {
+    let (mut app, commands) = connected_app();
+    app.chains.symbols = ChainSymbol::from_settings(&[crate::storage::SymbolConfig { symbol: "spy".into() }]);
+    app.request_chain_lookups("SPY");
+    app.request_chain_lookups("SPY");
+    let lookups: Vec<(i32, IbContract)> = drain(&commands)
+        .into_iter()
+        .filter_map(|c| if let TwsCommand::RequestContractDetails { req_id, contract } = c { Some((req_id, contract)) } else { None })
+        .collect();
+    assert_eq!(lookups.len(), 1, "once per symbol");
+    let (req_id, contract) = &lookups[0];
+    assert_eq!((contract.symbol.as_str(), contract.sec_type.as_str(), contract.exchange.as_str()), ("SPY", "STK", "SMART"));
+    let underlying = broker::ContractData {
+        req_id: *req_id,
+        con_id: 756_733,
+        symbol: "SPY".into(),
+        sec_type: "STK".into(),
+        expiry: String::new(),
+        strike: 0.0,
+        right: String::new(),
+        exchange: "SMART".into(),
+        currency: "USD".into(),
+        local_symbol: "SPY".into(),
+        trading_class: "SPY".into(),
+    };
+    app.tws_sender.send(TwsEvent::ContractDetails(underlying)).unwrap();
+    app.poll_tws();
+    let params_id = drain(&commands)
+        .into_iter()
+        .find_map(|c| if let TwsCommand::RequestOptionParams { req_id, underlying_con_id: 756_733, .. } = c { Some(req_id) } else { None })
+        .expect("the expiries are asked for with the contract id");
+    // An expiry that has passed, the nearest from today on and a later one, from the day of the test clock.
+    let day = |days: i64| (test_today() + chrono::Duration::days(days)).format("%Y%m%d").to_string();
+    let expirations = vec![day(-3), day(2), day(4)];
+    app.tws_sender
+        .send(TwsEvent::OptionParams {
+            req_id: params_id,
+            exchange: "SMART".into(),
+            underlying_con_id: 756_733,
+            trading_class: "SPY".into(),
+            multiplier: "100".into(),
+            expirations,
+            strikes: vec![580.0, 590.0],
+        })
+        .unwrap();
+    app.tws_sender.send(TwsEvent::OptionParamsEnd { req_id: params_id }).unwrap();
+    app.poll_tws();
+    let chains: Vec<IbContract> =
+        drain(&commands).into_iter().filter_map(|c| if let TwsCommand::RequestContractDetails { contract, .. } = c { Some(contract) } else { None }).collect();
+    assert_eq!(chains.len(), 1);
+    assert_eq!((chains[0].sec_type.as_str(), chains[0].last_trade_date_or_contract_month.as_str()), ("OPT", day(2).as_str()), "the first expiry from today on");
+    assert!(app.instant.params.state == crate::option_params::LookupState::Idle, "the Instant Order lookup is not touched");
+}
+
+/// The expiry the Quotes page shows is looked up when it is not loaded, also when it was kept from the symbol shown before and not
+/// picked in the list (a real session showed "waiting for the option chain" for SPX on an expiry chosen for INTC before). Once only:
+/// an expiry TWS has no options for is said so and not asked for again.
+#[test]
+fn the_expiry_the_quotes_page_shows_is_looked_up_once_however_it_was_chosen() {
+    let (mut app, commands) = connected_app();
+    app.chains.symbols = ChainSymbol::from_settings(&[crate::storage::SymbolConfig { symbol: "INTC".into() }]);
+    let later = (test_today() + chrono::Duration::days(4)).format("%Y%m%d").to_string();
+    app.quotes_view.symbol = "SPX".into();
+    app.quotes_view.expiry = later.clone();
+    app.load_quotes_chain();
+    app.load_quotes_chain();
+    let lookups: Vec<(i32, IbContract)> = drain(&commands)
+        .into_iter()
+        .filter_map(|c| if let TwsCommand::RequestContractDetails { req_id, contract } = c { Some((req_id, contract)) } else { None })
+        .collect();
+    assert_eq!(lookups.len(), 1, "once");
+    let (req_id, contract) = &lookups[0];
+    assert_eq!((contract.symbol.as_str(), contract.sec_type.as_str(), contract.last_trade_date_or_contract_month.as_str()), ("SPX", "OPT", later.as_str()));
+    app.tws_sender.send(TwsEvent::ContractDetailsEnd { req_id: *req_id }).unwrap();
+    app.poll_tws();
+    app.load_quotes_chain();
+    assert!(drain(&commands).is_empty(), "no options for it: not asked again");
+    assert_eq!(app.quotes_empty_text(&app.quotes_shown()), "TWS sent no options for this expiry.");
+}
+
+/// A chain an open trade has asked for already is not asked for again by the configured DTEs (a real session asked for the SPX
+/// chain of the day twice at every start).
+#[test]
+fn a_chain_already_asked_for_is_not_asked_for_again() {
+    let (mut app, commands) = connected_app();
+    app.chains.symbols = ChainSymbol::from_settings(&[]);
+    let today = app.clock.local().date_naive();
+    let expiry = expiry_for_dte(today, 0).expect("the test day is a weekday");
+    app.chains.pending_lookups.push((4711, "SPX".into(), expiry));
+    app.chains.symbols[0].dtes = vec![0];
+    app.request_chain_lookups("SPX");
+    assert!(!drain(&commands).iter().any(|c| matches!(c, TwsCommand::RequestContractDetails { contract, .. } if contract.sec_type == "OPT")));
 }

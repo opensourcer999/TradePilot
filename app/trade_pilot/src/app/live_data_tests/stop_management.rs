@@ -73,6 +73,7 @@ fn chain_option(con_id: i32, right: &str, strike: f64, expiry: &str, bid: f64, a
         bid: Some(bid),
         ask: Some(ask),
         delta: Some(0.1),
+        implied_vol: None,
         updated: None,
         updated_at: Some(Instant::now()),
     }

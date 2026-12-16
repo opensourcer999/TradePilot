@@ -1132,6 +1132,7 @@ mod tests {
     use super::*;
     use crate::records::StoredLeg;
     use crate::templates::StopSwitches;
+    use crate::test_days::{day_text, expiry};
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -1141,20 +1142,20 @@ mod tests {
     fn a_template_exit_is_a_time_of_the_day_or_minutes_after_the_fill() {
         let filled = chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(10, 15, 30).unwrap();
         let mut template = TradeTemplate::default();
-        assert_eq!(timed_exit_of(&template, "20261116", filled), None, "no exit set");
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled), None, "no exit set");
         template.exit_hour = 15;
         template.exit_minute = 45;
-        assert_eq!(timed_exit_of(&template, "20261116", filled).map(|e| (e.at, e.limit)), Some(("2026-11-16 15:45".to_string(), false)));
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled).map(|e| (e.at, e.limit)), Some((format!("{} 15:45", day_text(0, "%Y-%m-%d")), false)));
         template.exit_flags.exit_order_limit = true;
-        assert_eq!(timed_exit_of(&template, "20261116", filled).map(|e| e.limit), Some(true));
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled).map(|e| e.limit), Some(true));
         // Minutes in the trade win over the time of the day.
         template.exit_minutes_in_trade = 90;
-        assert_eq!(timed_exit_of(&template, "20261116", filled).map(|e| e.at), Some("2026-11-16 11:45".to_string()));
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled).map(|e| e.at), Some(format!("{} 11:45", day_text(0, "%Y-%m-%d"))));
         // An exit time that has passed counts as now.
         template.exit_minutes_in_trade = 0;
         template.exit_hour = 9;
         template.exit_minute = 30;
-        assert_eq!(timed_exit_of(&template, "20261116", filled).map(|e| e.at), Some("2026-11-16 10:15".to_string()));
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled).map(|e| e.at), Some(format!("{} 10:15", day_text(0, "%Y-%m-%d"))));
     }
 
     #[test]
@@ -1162,23 +1163,23 @@ mod tests {
         // Filled on Monday 16 Nov 2026 for a trade that expires on Wednesday the 18th (2 DTE).
         let filled = chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(10, 15, 30).unwrap();
         let mut template = TradeTemplate { exit_hour: 15, exit_minute: 0, ..TradeTemplate::default() };
-        let at = |template: &TradeTemplate| timed_exit_of(template, "20261118", filled).map(|e| e.at);
+        let at = |template: &TradeTemplate| timed_exit_of(template, &expiry(2), filled).map(|e| e.at);
         assert_eq!(at(&template), Some("2026-11-18 15:00".to_string()), "DTE 0: on the expiry day, not on the day of the fill");
         template.exit_dte = 1;
         assert_eq!(at(&template), Some("2026-11-17 15:00".to_string()), "DTE 1: the day before the expiry");
         template.exit_dte = 2;
-        assert_eq!(at(&template), Some("2026-11-16 15:00".to_string()), "DTE 2: the day of the fill");
+        assert_eq!(at(&template), Some(format!("{} 15:00", day_text(0, "%Y-%m-%d"))), "DTE 2: the day of the fill");
         template.exit_dte = 5;
-        assert_eq!(at(&template), Some("2026-11-16 10:15".to_string()), "that day is before the fill: the exit has passed and counts as now");
+        assert_eq!(at(&template), Some(format!("{} 10:15", day_text(0, "%Y-%m-%d"))), "that day is before the fill: the exit has passed and counts as now");
         // A 0-DTE trade is closed on its own day as before.
         template.exit_dte = 0;
-        assert_eq!(timed_exit_of(&template, "20261116", filled).map(|e| e.at), Some("2026-11-16 15:00".to_string()));
+        assert_eq!(timed_exit_of(&template, &expiry(0), filled).map(|e| e.at), Some(format!("{} 15:00", day_text(0, "%Y-%m-%d"))));
         // Minutes in the trade do not look at the expiry.
         template.exit_minutes_in_trade = 30;
         assert_eq!(at(&template), Some("2026-11-16 10:45".to_string()));
         // An expiry that cannot be read is the day of the fill.
         template.exit_minutes_in_trade = 0;
-        assert_eq!(timed_exit_of(&template, "", filled).map(|e| e.at), Some("2026-11-16 15:00".to_string()));
+        assert_eq!(timed_exit_of(&template, "", filled).map(|e| e.at), Some(format!("{} 15:00", day_text(0, "%Y-%m-%d"))));
     }
 
     #[test]
@@ -1186,10 +1187,10 @@ mod tests {
         // Friday 20 Nov 2026, filled; the trade expires on Monday the 23rd: 1 DTE would be Sunday, the exit is Friday.
         let filled = chrono::NaiveDate::from_ymd_opt(2026, 11, 20).unwrap().and_hms_opt(10, 0, 0).unwrap();
         let template = TradeTemplate { exit_hour: 15, exit_dte: 1, ..TradeTemplate::default() };
-        assert_eq!(timed_exit_of(&template, "20261123", filled).map(|e| e.at), Some("2026-11-20 15:00".to_string()));
+        assert_eq!(timed_exit_of(&template, &expiry(7), filled).map(|e| e.at), Some(format!("{} 15:00", day_text(4, "%Y-%m-%d"))));
         // Thanksgiving, Thursday 26 Nov 2026: the exit before an expiry on Friday the 27th with 1 DTE is Wednesday.
         let before = chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap().and_hms_opt(10, 0, 0).unwrap();
-        assert_eq!(timed_exit_of(&template, "20261127", before).map(|e| e.at), Some("2026-11-25 15:00".to_string()));
+        assert_eq!(timed_exit_of(&template, &expiry(11), before).map(|e| e.at), Some(format!("{} 15:00", day_text(9, "%Y-%m-%d"))));
     }
 
     #[test]
@@ -1258,7 +1259,7 @@ mod tests {
             long_call: leg(4, "6810"),
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261116".into(),
+            expiry: expiry(0),
             status: "Open".into(),
             price_close: None,
             stop_order_id: None,
@@ -1784,7 +1785,7 @@ mod tests {
             order_id: order,
             order_ref: format!("TraPi-{order}"),
             sec_type: "OPT".into(),
-            expiry: "20261116".into(),
+            expiry: expiry(0),
             right: "P".into(),
             strike: 6600.0,
             side: side.into(),
@@ -1893,7 +1894,7 @@ mod tests {
     fn rel_trade(trade_type: &str, put: bool) -> StoredTrade {
         let mut trade = iron_condor();
         trade.trade_type = trade_type.into();
-        trade.expiry = "20261116".into();
+        trade.expiry = expiry(0);
         trade.price_open = rust_decimal::Decimal::from_str_exact("0.3").unwrap();
         trade.long_put = None;
         trade.long_call = None;
@@ -1978,14 +1979,14 @@ mod tests {
     #[test]
     fn a_time_condition_names_the_minutes_before_the_close_in_the_zone_of_the_symbol() {
         // SPX closes at 15:00 Central, everything else at 16:00 Eastern.
-        assert_eq!(close_time("20261116", "SPX", 30, false).as_deref(), Some("20261116 14:30:00 US/Central"));
-        assert_eq!(close_time("20261116", "SPY", 30, false).as_deref(), Some("20261116 15:30:00 US/Eastern"));
-        assert_eq!(close_time("20261116", "SPX", 0, false).as_deref(), Some("20261116 15:00:00 US/Central"));
+        assert_eq!(close_time(&expiry(0), "SPX", 30, false).as_deref(), Some(format!("{} 14:30:00 US/Central", expiry(0)).as_str()));
+        assert_eq!(close_time(&expiry(0), "SPY", 30, false).as_deref(), Some(format!("{} 15:30:00 US/Eastern", expiry(0)).as_str()));
+        assert_eq!(close_time(&expiry(0), "SPX", 0, false).as_deref(), Some(format!("{} 15:00:00 US/Central", expiry(0)).as_str()));
         // An early-close day ends three hours earlier.
-        assert_eq!(close_time("20261127", "SPX", 30, true).as_deref(), Some("20261127 11:30:00 US/Central"));
-        assert_eq!(close_time("20261127", "QQQ", 0, true).as_deref(), Some("20261127 13:00:00 US/Eastern"));
+        assert_eq!(close_time(&expiry(11), "SPX", 30, true).as_deref(), Some(format!("{} 11:30:00 US/Central", expiry(11)).as_str()));
+        assert_eq!(close_time(&expiry(11), "QQQ", 0, true).as_deref(), Some(format!("{} 13:00:00 US/Eastern", expiry(11)).as_str()));
         // More minutes than the day has go over midnight; a bad date gives nothing.
-        assert_eq!(close_time("20261116", "SPY", 17 * 60, false).as_deref(), Some("20261115 23:00:00 US/Eastern"));
+        assert_eq!(close_time(&expiry(0), "SPY", 17 * 60, false).as_deref(), Some(format!("{} 23:00:00 US/Eastern", expiry(-1)).as_str()));
         assert_eq!(close_time("2026-11-16", "SPX", 30, false), None);
     }
 
@@ -2066,13 +2067,13 @@ mod tests {
         // The option's price OR (the underlying at or below strike + 5 AND the last 30 minutes).
         assert!(matches!(&c[0], IbCondition::Price { and_next: false, con_id: 2, .. }));
         assert_eq!(c[1], IbCondition::Price { and_next: true, is_more: false, price: 6605.0, con_id: 416_904, exchange: "CBOE".into(), trigger_method: 0 });
-        assert_eq!(c[2], IbCondition::Time { and_next: false, is_more: true, time: "20261116 14:30:00 US/Central".into() });
+        assert_eq!(c[2], IbCondition::Time { and_next: false, is_more: true, time: format!("{} 14:30:00 US/Central", expiry(0)) });
         // A call side: the underlying at or above strike - 5, and a custom number of minutes.
         let call = rel_trade("CallSpread", false);
         let rel = RelSettings { itm: Some(5), itm_minutes: Some(10), ..RelSettings::default() };
         let c = rel_conditions(&call, 3, d("0.9"), 0, &rel).unwrap();
         assert_eq!(c[1], IbCondition::Price { and_next: true, is_more: true, price: 6795.0, con_id: 416_904, exchange: "CBOE".into(), trigger_method: 0 });
-        assert_eq!(c[2], IbCondition::Time { and_next: false, is_more: true, time: "20261116 14:50:00 US/Central".into() });
+        assert_eq!(c[2], IbCondition::Time { and_next: false, is_more: true, time: format!("{} 14:50:00 US/Central", expiry(0)) });
         // The underlying of another symbol is named on its own exchange.
         let mut rut = put.clone();
         rut.symbol = "RUT".into();
@@ -2081,7 +2082,7 @@ mod tests {
         // "ITM only" starts with a window: only in the last minutes.
         let only = rel_conditions(&put, 2, d("0.9"), 0, &RelSettings { itm_only: true, ..RelSettings::default() }).unwrap();
         assert_eq!(only.len(), 2);
-        assert_eq!(only[0], IbCondition::Time { and_next: true, is_more: false, time: "20261116 14:30:00 US/Central".into() });
+        assert_eq!(only[0], IbCondition::Time { and_next: true, is_more: false, time: format!("{} 14:30:00 US/Central", expiry(0)) });
     }
 
     #[test]
@@ -2089,8 +2090,7 @@ mod tests {
         let mut trade = rel_trade("Custom", true);
         trade.short_put = None;
         trade.short_call = None;
-        trade.custom_legs =
-            Some(vec![crate::records::CustomLegStored { con_id: 7, right: "C".into(), strike: "6800".into(), expiry: "20261116".into(), ratio: -1 }]);
+        trade.custom_legs = Some(vec![crate::records::CustomLegStored { con_id: 7, right: "C".into(), strike: "6800".into(), expiry: expiry(0), ratio: -1 }]);
         let rel = RelSettings { itm: Some(5), ..rel_settings() };
         let c = rel_conditions(&trade, 7, d("0.9"), 0, &rel).unwrap();
         // A call: the underlying at or above 6795, as for the short call of a standard trade.
@@ -2105,7 +2105,7 @@ mod tests {
         let c = rel_conditions(&trade, 2, d("0.9"), 0, &rel).unwrap();
         assert_eq!(c.len(), 12 * 3 + 2);
         // Step one: until 121 minutes before the close (time before), AND the option's price, AND the underlying at or below the rail.
-        assert_eq!(c[0], IbCondition::Time { and_next: true, is_more: false, time: "20261116 12:59:00 US/Central".into() });
+        assert_eq!(c[0], IbCondition::Time { and_next: true, is_more: false, time: format!("{} 12:59:00 US/Central", expiry(0)) });
         assert!(matches!(&c[1], IbCondition::Price { and_next: true, con_id: 2, .. }));
         assert_eq!(c[2], IbCondition::Price { and_next: false, is_more: false, price: 6710.0, con_id: 416_904, exchange: "CBOE".into(), trigger_method: 0 });
         // The last step ends at the close; the ITM protection follows the steps.
@@ -2240,7 +2240,7 @@ mod tests {
         assert_eq!((profit.oca_group.as_str(), profit.oca_type), ("TradePilot-11", 3));
         let c = orders.contract;
         assert_eq!((c.sec_type.as_str(), c.trading_class.as_str(), c.right.as_str(), c.strike), ("OPT", "SPXW", "P", 6600.0));
-        assert_eq!(c.last_trade_date_or_contract_month, "20261116");
+        assert_eq!(c.last_trade_date_or_contract_month, expiry(0));
     }
 
     #[test]

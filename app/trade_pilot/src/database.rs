@@ -492,6 +492,7 @@ fn migrate_files(connection: &Connection, dir: &Path) -> io::Result<(usize, usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::test_days::expiry;
     use crate::test_support::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
@@ -518,7 +519,7 @@ mod tests {
             long_call: None,
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             status: "Open".into(),
             price_close: None,
             stop_order_id: Some(21),
@@ -580,7 +581,7 @@ mod tests {
             order_id: 7,
             order_ref: "TraPi-7".into(),
             sec_type: "OPT".into(),
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             right: "P".into(),
             strike: 7535.0,
             side: "SLD".into(),

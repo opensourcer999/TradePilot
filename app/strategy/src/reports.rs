@@ -291,6 +291,7 @@ pub fn trades_csv(rows: &[CsvTrade<'_>], mask_account: &dyn Fn(&str) -> String) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_days::expiry;
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -401,7 +402,7 @@ mod tests {
             long_call: None,
             put_ratio: 1,
             call_ratio: 1,
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             status: "Expired".into(),
             price_close: Some(rust_decimal::Decimal::from_str_exact("0").unwrap()),
             stop_order_id: None,

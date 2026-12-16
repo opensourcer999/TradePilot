@@ -162,6 +162,7 @@ pub fn other_client_orders_on<'a>(trade: &StoredTrade, orders: &'a [OpenOrderInf
 mod tests {
     use super::*;
     use crate::records::{CustomLegStored, ExitLevels, StoredLeg};
+    use crate::test_days::expiry;
 
     fn option(account: &str, con_id: i32, quantity: f64) -> Position {
         Position {
@@ -169,7 +170,7 @@ mod tests {
             contract_id: con_id.to_string(),
             symbol: "SPX".into(),
             security_type: "OPT".into(),
-            expiry: "20261218".into(),
+            expiry: expiry(32),
             strike: 6650.0,
             right: "P".into(),
             multiplier: Some(100.0),
@@ -250,7 +251,7 @@ mod tests {
 
     #[test]
     fn the_legs_of_a_custom_trade_count_with_their_ratio_and_sign() {
-        let leg = |con_id: i32, ratio: i32| CustomLegStored { con_id, right: "P".into(), strike: "6650".into(), expiry: "20261218".into(), ratio };
+        let leg = |con_id: i32, ratio: i32| CustomLegStored { con_id, right: "P".into(), strike: "6650".into(), expiry: expiry(32), ratio };
         let trade =
             StoredTrade { trade_type: "Custom".into(), short_put: None, long_put: None, custom_legs: Some(vec![leg(1, -1), leg(2, 2)]), ..put_spread(2) };
         let positions = [option("DU1", 1, -2.0), option("DU1", 2, 5.0)];
@@ -344,7 +345,7 @@ mod tests {
         assert_eq!((trade.trade_type.as_str(), trade.strikes.as_str(), trade.qty, trade.multiplier), ("PutSpread", "6650/6640 P", 2, 100));
         assert_eq!(trade.price_open, Decimal::new(7, 1), "1.20 received for the short, 0.50 paid for the long");
         assert_eq!((trade.order_id, trade.status.as_str(), trade.entry_unknown), (-1, "Open", false));
-        assert_eq!((trade.day.as_str(), trade.opened.as_str(), trade.expiry.as_str()), ("2026-11-27", "27-11-2026 10:15:00", "20261218"));
+        assert_eq!((trade.day.as_str(), trade.opened.as_str(), trade.expiry.as_str()), ("2026-11-27", "27-11-2026 10:15:00", expiry(32).as_str()));
         assert_eq!(trade.short_put.as_ref().map(|l| l.con_id), Some(1));
         assert_eq!(trade.long_put.as_ref().map(|l| l.con_id), Some(2));
     }

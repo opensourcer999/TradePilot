@@ -222,7 +222,7 @@ impl App {
         ui.add_space(14.0);
         self.appearance_card(ui);
         ui.add_space(14.0);
-        self.news_translation_card(ui);
+        self.news_card(ui);
         ui.add_space(14.0);
         white_card(ui, |ui| {
             section_header(ui, self.tr("Data location", "Datenablage"));
@@ -338,10 +338,26 @@ impl App {
         *ny_pm = pm;
     }
 
-    /// The News Translation group: the optional address that raises the daily limit of the free translation service.
-    fn news_translation_card(&mut self, ui: &mut egui::Ui) {
+    /// The News group: the countries whose news are loaded, and the optional address that raises the daily limit of the free
+    /// translation service.
+    fn news_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
-            section_header(ui, self.tr("News Translation", "Nachrichten-Übersetzung"));
+            section_header(ui, self.tr("News", "Nachrichten"));
+            setting_row(
+                ui,
+                self.tr("News from", "Nachrichten aus"),
+                self.tr("The countries whose news are loaded.", "Die Länder, deren Nachrichten geladen werden."),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        for region in crate::news::Region::ALL {
+                            let mut on = self.news_regions().contains(&region);
+                            crate::widgets::metal_checkbox(ui, &mut on, region.label());
+                            self.set_news_region(region, on);
+                            ui.add_space(12.0);
+                        }
+                    });
+                },
+            );
             setting_row(
                 ui,
                 self.tr("Contact address for the translation service (optional)", "Kontaktadresse für den Übersetzungsdienst (optional)"),
@@ -868,50 +884,18 @@ impl App {
         let configs = self.settings.symbol_configs.clone();
         let position = self.settings_selection.symbol.as_ref().and_then(|symbol| configs.iter().position(|c| &c.symbol == symbol));
         let selected = position.and_then(|index| configs.get(index)).cloned();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Edit", "Bearbeiten"))).clicked() {
-                if let Some(config) = &selected {
-                    self.load_symbol_config(config);
-                }
+        if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Delete", "L\u{f6}schen"))).clicked() {
+            if let Some(config) = &selected {
+                self.settings.symbol_configs.retain(|c| c.symbol != config.symbol);
+                self.settings_selection.symbol = None;
+                self.save_symbol_configs();
             }
-            if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Delete", "L\u{f6}schen"))).clicked() {
-                if let Some(config) = &selected {
-                    self.settings.symbol_configs.retain(|c| c.symbol != config.symbol);
-                    self.settings_selection.symbol = None;
-                }
-            }
-        });
+        }
         ui.add_space(4.0);
-        let columns = [
-            TableColumn::new("Symbol", 1.0, false),
-            TableColumn::new("Required DTEs", 1.4, false),
-            TableColumn::new("Put OTM", 1.0, false),
-            TableColumn::new("Call OTM", 1.0, false),
-            TableColumn::new("Put ITM", 1.0, false),
-            TableColumn::new("Call ITM", 1.0, false),
-        ];
-        let rows: Vec<Vec<TableCell>> = configs
-            .iter()
-            .map(|c| {
-                [&c.symbol, &c.required_dtes, &c.put_otm, &c.call_otm, &c.put_itm, &c.call_itm].into_iter().map(|text| TableCell::new(text.clone())).collect()
-            })
-            .collect();
+        let columns = [TableColumn::new("Symbol", 1.0, false)];
+        let rows: Vec<Vec<TableCell>> = configs.iter().map(|c| vec![TableCell::new(c.symbol.clone())]).collect();
         let clicks = data_table_rows(ui, "symbol_configs_table", &columns, &rows, position);
         self.settings_selection.symbol = next_selection(self.settings_selection.symbol.take(), clicks, |index| configs.get(index).map(|c| c.symbol.clone()));
-        if let Some(config) = clicks.double_clicked.and_then(|index| configs.get(index)) {
-            self.load_symbol_config(config);
-        }
-    }
-
-    /// Puts a symbol configuration into the fields to edit it.
-    fn load_symbol_config(&mut self, config: &SymbolConfig) {
-        self.new_symbol.clone_from(&config.symbol);
-        self.new_symbol_required_dtes.clone_from(&config.required_dtes);
-        self.new_symbol_window.put_otm.clone_from(&config.put_otm);
-        self.new_symbol_window.call_otm.clone_from(&config.call_otm);
-        self.new_symbol_window.put_itm.clone_from(&config.put_itm);
-        self.new_symbol_window.call_itm.clone_from(&config.call_itm);
-        self.template_order_flags.new_symbol_extended_quote_strikes = config.extended_quote_strikes;
     }
 
     /// The backups as a list: a click selects one, Restore loads its settings.
@@ -1010,63 +994,28 @@ impl App {
     fn symbol_configs_card(&mut self, ui: &mut egui::Ui) {
         white_card(ui, |ui| {
             section_header(ui, self.tr("Market Data Settings - Configure Symbols", "Marktdaten-Einstellungen - Symbole konfigurieren"));
-            if self.settings.symbol_configs.is_empty() {
-                ui.colored_label(
-                    muted_text(),
-                    self.tr("No symbols configured yet. Add one below.", "Noch keine Symbole konfiguriert. Unten eines hinzuf\u{fc}gen."),
-                );
-            } else {
+            ui.colored_label(
+                muted_text(),
+                self.tr(
+                    "The option chains of these symbols are followed; SPX always. Expiries and strikes are chosen on the Quotes page.",
+                    "Die Optionsketten dieser Symbole werden verfolgt, SPX immer. Verfallstag und Strikes w\u{e4}hlst du auf der Kursseite.",
+                ),
+            );
+            if !self.settings.symbol_configs.is_empty() {
                 self.symbol_configs_list(ui);
             }
             ui.add_space(12.0);
-            ui.label(RichText::new(self.tr("Add/Edit Symbol Configuration", "Symbol-Konfiguration hinzuf\u{fc}gen/bearbeiten")).strong());
             setting_row(ui, self.tr("Symbol", "Symbol"), "", |ui| {
                 crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.new_symbol).desired_width(100.0));
             });
-            setting_row(ui, self.tr("Required DTEs", "Ben\u{f6}tigte DTEs"), "", |ui| {
-                crate::widgets::metal_field(ui, egui::TextEdit::singleline(&mut self.new_symbol_required_dtes).desired_width(100.0));
-            });
-            let window_note = self.tr(
-                "Points around the underlying price that get live quotes; empty = the default of the symbol.",
-                "Punkte um den Kurs des Basiswerts, die Live-Kurse bekommen; leer = die Vorgabe des Symbols.",
-            );
-            let window = &mut self.new_symbol_window;
-            for (label, field) in [
-                (if self.settings.lang == Lang::De { "Put OTM (Punkte)" } else { "Put OTM (points)" }, &mut window.put_otm),
-                (if self.settings.lang == Lang::De { "Call OTM (Punkte)" } else { "Call OTM (points)" }, &mut window.call_otm),
-                (if self.settings.lang == Lang::De { "Put ITM (Punkte)" } else { "Put ITM (points)" }, &mut window.put_itm),
-                (if self.settings.lang == Lang::De { "Call ITM (Punkte)" } else { "Call ITM (points)" }, &mut window.call_itm),
-            ] {
-                setting_row(ui, label, window_note, |ui| {
-                    crate::widgets::metal_field(ui, egui::TextEdit::singleline(field).desired_width(80.0));
-                });
-            }
-            setting_row(ui, self.tr("Extended Quote Strikes", "Erweiterte Quote-Strikes"), "", |ui| {
-                toggle_switch(ui, &mut self.template_order_flags.new_symbol_extended_quote_strikes);
-            });
             ui.add_space(10.0);
-            if ui.add(crate::widgets::MetalButton::new(self.tr("Save Symbol", "Symbol speichern"))).clicked() {
+            if ui.add(crate::widgets::MetalButton::new(self.tr("Add Symbol", "Symbol hinzuf\u{fc}gen"))).clicked() {
                 let symbol = self.new_symbol.trim().to_uppercase();
-                if !symbol.is_empty() {
-                    let entry = SymbolConfig {
-                        symbol: symbol.clone(),
-                        required_dtes: self.new_symbol_required_dtes.trim().to_string(),
-                        put_otm: window_value(&self.new_symbol_window.put_otm),
-                        call_otm: window_value(&self.new_symbol_window.call_otm),
-                        put_itm: window_value(&self.new_symbol_window.put_itm),
-                        call_itm: window_value(&self.new_symbol_window.call_itm),
-                        extended_quote_strikes: self.template_order_flags.new_symbol_extended_quote_strikes,
-                    };
-                    if let Some(existing) = self.settings.symbol_configs.iter_mut().find(|s| s.symbol == symbol) {
-                        *existing = entry;
-                    } else {
-                        self.settings.symbol_configs.push(entry);
-                    }
-                    self.new_symbol.clear();
-                    self.new_symbol_required_dtes.clear();
-                    self.new_symbol_window = super::SymbolWindowForm::default();
-                    self.template_order_flags.new_symbol_extended_quote_strikes = false;
+                if !symbol.is_empty() && !self.settings.symbol_configs.iter().any(|s| s.symbol == symbol) {
+                    self.settings.symbol_configs.push(SymbolConfig { symbol });
+                    self.save_symbol_configs();
                 }
+                self.new_symbol.clear();
             }
         });
     }
@@ -1215,13 +1164,6 @@ impl App {
     }
 }
 
-/// A typed value of the quote window as it is stored: a number above 0 (a comma taken as the decimal point), else empty, which means
-/// the default of the symbol.
-fn window_value(text: &str) -> String {
-    let text = text.trim().replace(',', ".");
-    text.parse::<f64>().ok().filter(|value| *value > 0.0 && value.is_finite()).map_or_else(String::new, |_| text)
-}
-
 /// What the page says after a restore, and whether it is a warning: restored, and - if the backup is of another version - which
 /// settings kept their current value and which entries were left out. The restored settings still have to be saved.
 fn restore_message(file: &str, restored: &crate::storage::Restored, de: bool) -> (String, bool) {
@@ -1254,7 +1196,7 @@ fn restore_message(file: &str, restored: &crate::storage::Restored, de: bool) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{restore_message, window_value};
+    use super::restore_message;
     use crate::storage::Restored;
 
     #[test]
@@ -1266,15 +1208,5 @@ mod tests {
         let (text, problem) = restore_message("backup-1.json", &older, false);
         assert!(problem);
         assert!(text.contains("restored") && text.contains("1 not in the backup") && text.contains("light_mode") && text.contains("old_switch"), "{text}");
-    }
-
-    #[test]
-    fn a_window_value_is_a_number_above_zero_or_empty() {
-        assert_eq!(window_value(" 220 "), "220");
-        assert_eq!(window_value("12,5"), "12.5");
-        assert_eq!(window_value("0"), "");
-        assert_eq!(window_value("-5"), "");
-        assert_eq!(window_value("abc"), "");
-        assert_eq!(window_value(""), "");
     }
 }

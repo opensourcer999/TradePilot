@@ -141,6 +141,12 @@ pub static HELP: &[HelpEntry] = &[
         text_de: "Die Sprache der Oberfläche und der Nachrichtenübersetzung. Das Protokoll bleibt auf Englisch, damit es jeder lesen kann, der dir bei einem Problem hilft.",
     },
     HelpEntry {
+        en: "News from",
+        de: "Nachrichten aus",
+        text_en: "The countries whose economic news are loaded: DE (tagesschau.de), GB (BBC) and US (CNBC, Yahoo Finance). A country switched off disappears from the News page at once; with none ticked no news are loaded.",
+        text_de: "Die Länder, deren Wirtschaftsnachrichten geladen werden: DE (tagesschau.de), GB (BBC) und US (CNBC, Yahoo Finance). Ein abgewähltes Land verschwindet sofort von der Nachrichtenseite. Ist keines angehakt, werden keine Nachrichten geladen.",
+    },
+    HelpEntry {
         en: "Contact address for the translation service (optional)",
         de: "Kontaktadresse für den Übersetzungsdienst (optional)",
         text_en: "News in another language are translated by the free service MyMemory, which allows a limited amount of text per day. With an e-mail address of its own that limit is much higher. Use an address made for this, not your private one: it is sent to the service with every translation.",
@@ -290,44 +296,8 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Symbol",
         de: "Symbol",
-        text_en: "An underlying whose options TradePilot is to load (SPX, XSP, QQQ ...). Only the options of configured symbols get live quotes, and templates can only trade those.",
-        text_de: "Ein Basiswert, dessen Optionen TradePilot laden soll, etwa SPX, XSP oder QQQ. Nur für die Optionen konfigurierter Symbole gibt es Live-Kurse, und nur mit ihnen können Templates handeln.",
-    },
-    HelpEntry {
-        en: "Required DTEs",
-        de: "Benötigte DTEs",
-        text_en: "Which expirations to load, as days to expiration separated by commas: 0 = today, 1 = the next trading day, \"0,1,7\". Every expiration costs market data lines, so load only those your templates trade.",
-        text_de: "Welche Verfallstermine geladen werden, angegeben als Tage bis zum Verfall und durch Kommas getrennt: 0 ist heute, 1 der nächste Handelstag, zum Beispiel „0,1,7“. Jeder Verfallstermin belegt Marktdatenzeilen, lade also nur die, die deine Templates tatsächlich handeln.",
-    },
-    HelpEntry {
-        en: "Put OTM (points)",
-        de: "Put OTM (Punkte)",
-        text_en: "How far below the underlying price puts get live quotes. Interactive Brokers allows only a limited number of market data lines at the same time (often 100); this window decides which options use them. It must reach the strikes your templates pick. Empty = the default of the symbol.",
-        text_de: "Bis zu wie viele Punkte unter dem Kurs des Basiswerts Puts mit Live-Kursen versorgt werden. Interactive Brokers erlaubt nur eine begrenzte Zahl gleichzeitiger Marktdatenzeilen, oft 100. Dieser Bereich legt fest, welche Optionen sie bekommen, und muss die Strikes abdecken, die deine Templates auswählen. Leer bedeutet: Vorgabe des Symbols.",
-    },
-    HelpEntry {
-        en: "Call OTM (points)",
-        de: "Call OTM (Punkte)",
-        text_en: "How far above the underlying price calls get live quotes (see Put OTM). Empty = the default of the symbol.",
-        text_de: "Bis zu wie viele Punkte über dem Kurs des Basiswerts Calls mit Live-Kursen versorgt werden (siehe Put OTM). Leer bedeutet: Vorgabe des Symbols.",
-    },
-    HelpEntry {
-        en: "Put ITM (points)",
-        de: "Put ITM (Punkte)",
-        text_en: "How far above the price, into the money, puts still get quotes: for a trade whose short has gone in the money, and for strike choices close to the price. Empty = the default of the symbol.",
-        text_de: "Bis zu wie viele Punkte über dem Kurs, also im Geld, Puts noch Kurse erhalten. Das braucht es für Trades, deren Short ins Geld gelaufen ist, und für Strikes nahe am aktuellen Kurs. Leer bedeutet: Vorgabe des Symbols.",
-    },
-    HelpEntry {
-        en: "Call ITM (points)",
-        de: "Call ITM (Punkte)",
-        text_en: "How far below the price, into the money, calls still get quotes (see Put ITM). Empty = the default of the symbol.",
-        text_de: "Bis zu wie viele Punkte unter dem Kurs, also im Geld, Calls noch Kurse erhalten (siehe Put ITM). Leer bedeutet: Vorgabe des Symbols.",
-    },
-    HelpEntry {
-        en: "Extended Quote Strikes",
-        de: "Erweiterte Quote-Strikes",
-        text_en: "Quotes more strikes than the window asks for, for templates that pick far out of the money. It uses more market data lines.",
-        text_de: "Lädt Kurse für mehr Strikes, als der eingestellte Bereich vorsieht, für Templates, die weit aus dem Geld auswählen. Das belegt zusätzliche Marktdatenzeilen.",
+        text_en: "An underlying whose options TradePilot is to follow (SPX, XSP, QQQ ...); SPX is always followed. Its expiries are looked up at TWS and the nearest one is loaded; the Quotes page lists every expiry and shows the strikes its strike filter picks.",
+        text_de: "Ein Basiswert, dessen Optionen TradePilot verfolgen soll, etwa SPX, XSP oder QQQ; SPX wird immer verfolgt. Seine Verfallstermine werden bei der TWS abgefragt, der nächste wird geladen. Die Kursseite listet alle Verfallstermine und zeigt die Basispreise, die ihr Filter auswählt.",
     },
     // Safety Features
     HelpEntry {

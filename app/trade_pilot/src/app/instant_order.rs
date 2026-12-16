@@ -4,7 +4,7 @@ use super::{
     action_color, card_bg, check_order_quantity, confirm_buttons, dec, expiry_for_dte, fill_attempts, fill_wait, fix_price, format_date, format_strike,
     muted_text, navy_bar, nearest_strike_index, option_chain_lookup, option_trading_class, parse_date_input, parse_dec, send_counted, template_ib_order,
     template_strategy_and_name, trade_entry, underlying_lookup_exchange, visible_templates, white_card, App, Color32, Decimal, Duration, EntrySelection,
-    IbContract, IbOrder, Instant, OrderHandling, PendingInstantOrder, PendingTemplateOrder, RichText, TradeTemplate, TwsCommand, ACCENT_BLUE,
+    IbContract, IbOrder, Instant, LookupFor, OrderHandling, PendingInstantOrder, PendingTemplateOrder, RichText, TradeTemplate, TwsCommand, ACCENT_BLUE,
     CARD_SCROLLBAR_GAP, GREEN_TXT, INSTANT_LIMIT_REFRESH, RED,
 };
 use eframe::egui;
@@ -211,8 +211,7 @@ impl App {
                     // Until expiries/strikes are loaded the Expiry/Strike lists are empty, so the
                     // button that fills them stands out (filled accent) while it can be used.
                     let fetch_label = self.tr("Fetch from TWS", "Von der TWS laden");
-                    let fetching = self.instant.contract_details_req_id.is_some() || self.instant.option_params_req_id.is_some();
-                    let needs_fetch = can_fetch && self.instant.option_expirations.is_empty() && !fetching;
+                    let needs_fetch = can_fetch && self.instant.params.expirations.is_empty() && !self.instant.params.is_running();
                     let fetch_button = if needs_fetch {
                         crate::widgets::MetalButton::new(RichText::new(format!("⟳ {fetch_label}")).color(Color32::WHITE).strong()).fill(ACCENT_BLUE)
                     } else {
@@ -221,8 +220,9 @@ impl App {
                     if ui.add_enabled(can_fetch, fetch_button).clicked() {
                         self.request_option_params();
                     }
-                    if !self.instant.option_params_status.is_empty() {
-                        ui.add(egui::Label::new(RichText::new(self.instant.option_params_status.clone()).italics().color(muted_text())).extend());
+                    let status = self.option_lookup_text(&LookupFor::InstantOrder);
+                    if !status.is_empty() {
+                        ui.add(egui::Label::new(RichText::new(status).italics().color(muted_text())).extend());
                     }
                     ui.end_row();
                 }
@@ -241,7 +241,7 @@ impl App {
             let expiry_text = if self.instant.expiry.is_empty() { self.tr("(select)", "(wählen)").to_string() } else { format_date(&self.instant.expiry) };
             crate::widgets::metal_combo(ui, |ui| {
                 egui::ComboBox::from_id_salt("instant_expiry_combo").selected_text(expiry_text).show_ui(ui, |ui| {
-                    for expiry in self.instant.option_expirations.clone() {
+                    for expiry in self.instant.params.expirations.clone() {
                         let label = format_date(&expiry);
                         ui.selectable_value(&mut self.instant.expiry, expiry, label);
                     }
@@ -252,12 +252,12 @@ impl App {
             // On opening, the list is scrolled to (and keyboard focus put on) the strike
             // nearest the underlying's current price.
             let nearest =
-                self.underlying_price(&self.instant.symbol.trim().to_uppercase()).and_then(|price| nearest_strike_index(&self.instant.option_strikes, price));
+                self.underlying_price(&self.instant.symbol.trim().to_uppercase()).and_then(|price| nearest_strike_index(&self.instant.params.strikes, price));
             // A few frames, not one: egui's first popup frame is an invisible sizing pass.
             let just_opened = self.instant.strike_list_frames < 3;
             let popup = crate::widgets::metal_combo(ui, |ui| {
                 egui::ComboBox::from_id_salt("instant_strike_combo").selected_text(strike_text).height(300.0).show_ui(ui, |ui| {
-                    for (i, strike) in self.instant.option_strikes.clone().into_iter().enumerate() {
+                    for (i, strike) in self.instant.params.strikes.clone().into_iter().enumerate() {
                         let label = format_strike(strike);
                         let item = ui.selectable_value(&mut self.instant.strike, label.clone(), label);
                         if just_opened && nearest == Some(i) {
@@ -419,74 +419,22 @@ impl App {
         let _logged = self.submit_cancel(order_id);
     }
 
-    /// Step 1 of fetching real expiries/strikes for the Instant Order Contract card: resolves a
-    /// real underlying `Contract.ConId` via `TwsCommand::RequestContractDetails`
-    /// (`IBApi.EClient.reqContractDetails`). Not gated by `trading_allowed()`: like live quotes,
-    /// this is a read-only market-data/reference-data request, not an order.
-    ///
-    /// An earlier version of this sent `underlyingConId = 0` ("unresolved") straight to
-    /// `reqSecDefOptParams` on the assumption that TWS would match by symbol/secType alone - TWS
-    /// does not do that reliably, so the dropdowns stayed empty. This two-step flow (resolve the
-    /// real conId first, see `request_option_params_for_con_id`) replaces that guess.
+    /// The Fetch button of the Instant Order ticket: looks up the expiries and strikes of the ticket's underlying.
     pub(super) fn request_option_params(&mut self) {
-        let Some(sender) = self.tws_cmd_sender.clone() else {
-            return;
-        };
-        let mut unsent = 0;
         let symbol = self.instant.symbol.trim().to_string();
         if symbol.is_empty() {
             return;
         }
-        let req_id = self.next_request_id();
-        self.instant.contract_details_req_id = Some(req_id);
-        self.instant.option_params_req_id = None;
-        self.instant.option_expirations.clear();
-        self.instant.option_strikes.clear();
         self.instant.expiry.clear();
         self.instant.strike.clear();
-        self.instant.option_params_status = self.tr("Resolving underlying contract with TWS...", "Löse Basiswert-Kontrakt mit der TWS auf...").to_string();
-        let contract = IbContract {
+        let underlying = IbContract {
             symbol: symbol.clone(),
             sec_type: self.instant.underlying_sec_type.clone(),
             exchange: underlying_lookup_exchange(&symbol, &self.instant.underlying_sec_type, self.instant.exchange.trim()),
             currency: self.instant.currency.trim().to_string(),
             ..IbContract::default()
         };
-        self.log(&format!(
-            "Resolving contract id for {symbol} ({}, {})",
-            contract.sec_type,
-            if contract.exchange.is_empty() { "any exchange" } else { contract.exchange.as_str() }
-        ));
-        send_counted(&sender, TwsCommand::RequestContractDetails { req_id, contract }, &mut unsent);
-        self.log_unsent_requests("request option params", unsent);
-    }
-
-    /// Step 2: once a real `Contract.ConId` has come back from TWS (`TwsEvent::ContractConId`),
-    /// sends the actual `TwsCommand::RequestOptionParams` (`IBApi.EClient.reqSecDefOptParams`)
-    /// using it. `fut_fop_exchange` of `""` means "all exchanges", IB's own documented convention
-    /// for that parameter.
-    pub(super) fn request_option_params_for_con_id(&mut self, con_id: i32) {
-        let Some(sender) = self.tws_cmd_sender.clone() else {
-            return;
-        };
-        let mut unsent = 0;
-        let symbol = self.instant.symbol.trim().to_string();
-        let req_id = self.next_request_id();
-        self.instant.option_params_req_id = Some(req_id);
-        self.instant.option_params_status = self.tr("Fetching expiries/strikes from TWS...", "Lade Verfalltermine/Strikes von der TWS...").to_string();
-        self.log(&format!("Resolved {symbol} to conId {con_id}; requesting option expiries/strikes"));
-        send_counted(
-            &sender,
-            TwsCommand::RequestOptionParams {
-                req_id,
-                underlying_symbol: symbol,
-                fut_fop_exchange: String::new(),
-                underlying_sec_type: self.instant.underlying_sec_type.clone(),
-                underlying_con_id: con_id,
-            },
-            &mut unsent,
-        );
-        self.log_unsent_requests("request option params for con id", unsent);
+        self.start_option_lookup(&LookupFor::InstantOrder, underlying);
     }
 
     /// Builds a real `IbContract`/`IbOrder` from the Instant Order ticket and sends it to TWS via
@@ -1087,6 +1035,11 @@ impl App {
         let Some(sender) = self.tws_cmd_sender.clone() else {
             return;
         };
+        // Asked for already (by a trade, a template, the Quotes page or the nearest expiry) or loaded.
+        let asked = self.chains.pending_lookups.iter().any(|(_, s, e)| s == symbol && e == expiry);
+        if asked || self.chains.contracts.iter().any(|c| c.symbol == symbol && c.expiry == expiry) {
+            return;
+        }
         let mut unsent = 0;
         let req_id = self.next_request_id();
         self.chains.pending_lookups.push((req_id, symbol.to_string(), expiry.to_string()));

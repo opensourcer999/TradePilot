@@ -581,6 +581,7 @@ pub fn rebuild(execs: &[StoredExecution], known: &[StoredTrade]) -> Rebuilt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_days::expiry;
 
     #[allow(clippy::too_many_arguments)]
     fn exec(id: &str, time: &str, order: i32, reference: &str, con: i32, right: &str, strike: f64, side: &str, qty: f64, price: f64) -> StoredExecution {
@@ -593,7 +594,7 @@ mod tests {
             order_id: order,
             order_ref: reference.into(),
             sec_type: "OPT".into(),
-            expiry: "20261113".into(),
+            expiry: expiry(-3),
             right: right.into(),
             strike,
             side: side.into(),
@@ -681,7 +682,7 @@ mod tests {
     fn an_order_without_the_reference_of_the_app_and_without_a_standard_type_is_no_trade() {
         // A calendar closed by hand in TWS: the near put bought back, the far put sold - order 55, no reference.
         let mut far = exec("f", T, 55, "", 12, "P", 7535.0, "SLD", 1.0, 3.0);
-        far.expiry = "20261120".into();
+        far.expiry = expiry(4);
         let closing = [exec("n", T, 55, "", 11, "P", 7535.0, "BOT", 1.0, 2.0), far];
         assert_eq!(rebuild(&closing, &[]).new, [] as [StoredTrade; 0]);
     }
@@ -736,7 +737,7 @@ mod tests {
         let [trade] = found.new.as_slice() else { panic!("one trade expected, got {}", found.new.len()) };
         assert_eq!((trade.trade_type.as_str(), trade.strikes.as_str(), trade.qty, trade.order_id), ("PutSpread", "7535/7530 P", 1, 7));
         // 1.40 sold - 0.65 bought = 0.75 credit.
-        assert_eq!((trade.price_open.normalize().to_string().as_str(), trade.status.as_str(), trade.expiry.as_str()), ("0.75", "Open", "20261113"));
+        assert_eq!((trade.price_open.normalize().to_string().as_str(), trade.status.as_str(), trade.expiry.as_str()), ("0.75", "Open", expiry(-3).as_str()));
         assert_eq!((trade.day.as_str(), trade.opened.as_str()), ("2026-11-13", "13-11-2026 21:30:05"));
         assert_eq!(trade.short_put.as_ref().map(|l| l.con_id), Some(11));
         assert_eq!(trade.long_put.as_ref().map(|l| l.con_id), Some(12));
@@ -846,12 +847,12 @@ mod tests {
     #[test]
     fn a_calendar_is_recognized_by_its_two_expirations() {
         let far = |mut e: StoredExecution| {
-            e.expiry = "20261120".into();
+            e.expiry = expiry(4);
             e
         };
         let put = vec![exec("a", T, 7, OPEN, 11, "P", 7535.0, "SLD", 1.0, 2.5), far(exec("b", T, 7, OPEN, 12, "P", 7535.0, "BOT", 1.0, 3.5))];
         let [cal] = rebuild(&put, &[]).new.try_into().unwrap_or_else(|_| panic!("one trade expected"));
-        assert_eq!((cal.trade_type.as_str(), cal.price_open.normalize().to_string().as_str(), cal.expiry.as_str()), ("PutCalendar", "-1", "20261113"));
+        assert_eq!((cal.trade_type.as_str(), cal.price_open.normalize().to_string().as_str(), cal.expiry.as_str()), ("PutCalendar", "-1", expiry(-3).as_str()));
         let call = vec![exec("a", T, 7, OPEN, 11, "C", 7600.0, "SLD", 1.0, 2.5), far(exec("b", T, 7, OPEN, 12, "C", 7600.0, "BOT", 1.0, 3.5))];
         assert_eq!(rebuild(&call, &[]).new.first().map(|t| t.trade_type.as_str()), Some("CallCalendar"));
         let double = vec![
@@ -871,7 +872,7 @@ mod tests {
     #[test]
     fn a_calendar_stays_open_until_both_legs_are_booked_expired() {
         let far = |mut e: StoredExecution| {
-            e.expiry = "20261120".into();
+            e.expiry = expiry(4);
             e
         };
         let entry = vec![exec("a", T, 7, OPEN, 11, "P", 7535.0, "SLD", 1.0, 2.5), far(exec("b", T, 7, OPEN, 12, "P", 7535.0, "BOT", 1.0, 3.5))];
@@ -881,7 +882,7 @@ mod tests {
         let mut execs = entry.clone();
         execs.push(near_booking.clone());
         assert!(rebuild(&execs, &known).updated.is_empty(), "the far leg is still alive");
-        let far_booking = StoredExecution { expiry: "20261120".into(), ..exec("y", T, 0, "", 12, "P", 7535.0, "SLD", 1.0, 0.0) };
+        let far_booking = StoredExecution { expiry: expiry(4), ..exec("y", T, 0, "", 12, "P", 7535.0, "SLD", 1.0, 0.0) };
         execs.push(far_booking);
         let updated = rebuild(&execs, &known).updated;
         assert_eq!(updated.first().map(|t| t.status.as_str()), Some("Expired"));

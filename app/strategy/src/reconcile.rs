@@ -180,6 +180,7 @@ pub fn stop_coverage<S: std::hash::BuildHasher>(trade: &StoredTrade, remaining: 
 mod tests {
     use super::*;
     use crate::records::{ExitLevels, StopAdjustments};
+    use crate::test_days::expiry;
 
     /// An open put spread with stop #11 and profit target #12.
     fn trade() -> StoredTrade {
@@ -349,7 +350,7 @@ mod tests {
             contract_id: con_id.to_string(),
             symbol: "SPX".into(),
             security_type: "OPT".into(),
-            expiry: "20261130".into(),
+            expiry: expiry(14),
             strike: 0.0,
             right: "P".into(),
             multiplier: Some(100.0),

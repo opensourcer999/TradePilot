@@ -35,6 +35,7 @@ impl App {
         }
         self.check_daily_profit_target(now);
         self.check_ib_link(now);
+        self.check_expected_data(now);
         if self.market_is_open() {
             self.check_beyond_stop(now);
             self.check_missing_quotes(now);
@@ -222,6 +223,39 @@ impl App {
             self.log(&format!("WARNING: Trade Quotes Missing or Outdated: {}", unpriced.join("; ")));
             self.notify_alert(AlertKind::QuotesMissing, &trade_mail::quotes_missing(&unpriced));
         }
+    }
+
+    /// Market data the subscribed lines should carry but do not (`OptionChains::data_gaps`): a gap that lasts `QUOTES_HOLD` in an
+    /// open US session is written to the log as a warning, again every `REPEAT_PAUSE` while it lasts, and its end once as information.
+    /// Outside the session, and while the session to TWS is young, nothing is judged and what was seen is forgotten without a word.
+    pub(super) fn check_expected_data(&mut self, now: Instant) {
+        let session_old = self.session.connected_at.is_some_and(|at| now.saturating_duration_since(at) >= QUOTES_HOLD);
+        if !session_old || !self.market_is_open() {
+            for key in std::mem::take(&mut self.watch.data_gaps_seen) {
+                self.watch.sustained.fire(&key, false, now, QUOTES_HOLD, REPEAT_PAUSE);
+            }
+            self.watch.data_gaps_reported.clear();
+            return;
+        }
+        let gaps = self.chains.data_gaps();
+        let keys: Vec<String> = gaps.iter().map(crate::option_chain::DataGap::key).collect();
+        for gap in &gaps {
+            let key = gap.key();
+            if self.watch.sustained.fire(&key, true, now, QUOTES_HOLD, REPEAT_PAUSE) {
+                let text = gap.describe();
+                self.log(&format!("WARNING: Market data missing for {} minutes: {text}", QUOTES_HOLD.as_secs() / 60));
+                self.watch.data_gaps_reported.retain(|(k, _)| *k != key);
+                self.watch.data_gaps_reported.push((key, text));
+            }
+        }
+        for key in std::mem::take(&mut self.watch.data_gaps_seen).into_iter().filter(|k| !keys.contains(k)) {
+            self.watch.sustained.fire(&key, false, now, QUOTES_HOLD, REPEAT_PAUSE);
+            if let Some(index) = self.watch.data_gaps_reported.iter().position(|(k, _)| *k == key) {
+                let (_, text) = self.watch.data_gaps_reported.remove(index);
+                self.log(&format!("Market data no longer missing: {text}"));
+            }
+        }
+        self.watch.data_gaps_seen = keys;
     }
 
     /// "Open Short 0 DTE ETF/Equity Position(s)": a short option on an ETF or stock that expires today (cash-settled

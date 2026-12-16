@@ -25,7 +25,7 @@ use crate::{
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -232,12 +232,29 @@ pub(crate) fn send_command(stream: &mut TcpStream, server_version_num: i32, comm
 /// with them the place of every field the app reads can be checked against a real message.
 pub(crate) static RAW_OPEN_ORDER_LOGGED: AtomicBool = AtomicBool::new(false);
 pub(crate) static RAW_PORTFOLIO_LOGGED: AtomicBool = AtomicBool::new(false);
+/// The tick types whose first `tickOptionComputation` message of the session was written to the log (`None`: one whose tick type
+/// could not be read). One per tick type, so a model computation shows up even when bid, ask and last computations come first.
+pub(crate) static RAW_OPTION_COMPUTATION_LOGGED: Mutex<Vec<Option<i32>>> = Mutex::new(Vec::new());
 
 /// Writes the first `read` fields of a `kind` of message to the log as TWS sent them, the first time in the session (`logged`): the
 /// fields the app reads, with the account at `account` masked. The rest is left out, as it carries the TWS user name (`submitter`).
 fn log_raw_once(logged: &AtomicBool, kind: &str, fields: &[String], read: usize, account: usize, sender: &mpsc::Sender<TwsEvent>) {
     if !logged.swap(true, Ordering::Relaxed) {
         let _ = sender.send(TwsEvent::Log(format!("TWS raw {kind} message (to check the fields TradePilot reads): {}", masked_head(fields, read, account))));
+    }
+}
+
+/// Writes a `tickOptionComputation` message to the log as TWS sent it, the first one of each tick type in the session. It carries
+/// no account, so nothing is masked.
+fn log_raw_option_computation_once(tick_type: Option<i32>, fields: &[String], sender: &mpsc::Sender<TwsEvent>) {
+    let mut logged = RAW_OPTION_COMPUTATION_LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    if !logged.contains(&tick_type) {
+        logged.push(tick_type);
+        let kind = tick_type.map_or_else(|| "unreadable".to_string(), |t| t.to_string());
+        let _ = sender.send(TwsEvent::Log(format!(
+            "TWS raw tickOptionComputation message, tick type {kind} (to check the fields TradePilot reads): {}",
+            fields.join("|")
+        )));
     }
 }
 
@@ -412,8 +429,10 @@ fn handle_order_and_chain_message(message_fields: &[String], server_version_num:
             }
         }
         Some(id) if id.parse::<i32>() == Ok(IN_TICK_OPTION_COMPUTATION) => {
-            if let Some((ticker_id, tick_type, delta)) = parse_option_delta(message_fields, server_version_num) {
-                let _ = sender.send(TwsEvent::OptionDelta { ticker_id, tick_type, delta });
+            let parsed = parse_option_delta(message_fields, server_version_num);
+            log_raw_option_computation_once(parsed.map(|(_, tick_type, _, _)| tick_type), message_fields, sender);
+            if let Some((ticker_id, tick_type, delta, implied_vol)) = parsed {
+                let _ = sender.send(TwsEvent::OptionDelta { ticker_id, tick_type, delta, implied_vol });
             }
         }
         Some(id) if id.parse::<i32>() == Ok(IN_HISTORICAL_DATA) => {
@@ -470,6 +489,7 @@ pub fn tws_session_at(
     // A new session writes its first raw messages again.
     RAW_OPEN_ORDER_LOGGED.store(false, Ordering::Relaxed);
     RAW_PORTFOLIO_LOGGED.store(false, Ordering::Relaxed);
+    RAW_OPTION_COMPUTATION_LOGGED.lock().unwrap_or_else(PoisonError::into_inner).clear();
     let server_version_num = i32::try_from(server_version).unwrap_or(i32::MAX);
 
     start_api_session(&mut stream, server_version, client_id, stop, sender)?;

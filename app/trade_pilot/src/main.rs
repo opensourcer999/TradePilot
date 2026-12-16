@@ -28,6 +28,7 @@ mod news;
 mod notifications;
 mod number_lists;
 mod option_chain;
+mod option_params;
 mod schedule;
 mod schedule_editor;
 mod schedule_export;
@@ -37,6 +38,7 @@ mod secrets;
 mod settings_help;
 mod single_instance;
 mod storage;
+mod strike_filter;
 mod templates;
 #[cfg(test)]
 mod test_support;
@@ -97,8 +99,10 @@ fn main() -> eframe::Result<()> {
     let new_template = args.iter().position(|a| a == "--new-template").and_then(|i| args.get(i + 1)).cloned();
     // With --new-template: clicks Save with this template name (shows the validation display).
     let try_save = args.iter().position(|a| a == "--try-save").and_then(|i| args.get(i + 1)).cloned();
-    let window_width = args.iter().position(|a| a == "--width").and_then(|i| args.get(i + 1)).and_then(|value| value.parse::<f32>().ok()).unwrap_or(1430.0);
-    let window_height = args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|value| value.parse::<f32>().ok()).unwrap_or(800.0);
+    let window_width =
+        args.iter().position(|a| a == "--width").and_then(|i| args.get(i + 1)).and_then(|value| value.parse::<f32>().ok()).unwrap_or(app::WINDOW_SIZE[0]);
+    let window_height =
+        args.iter().position(|a| a == "--height").and_then(|i| args.get(i + 1)).and_then(|value| value.parse::<f32>().ok()).unwrap_or(app::WINDOW_SIZE[1]);
     // The window's title bar names the version after the app.
     let title = format!("TradePilot {}", app::APP_VERSION);
     // A screenshot run makes no connection and may run beside the app.
@@ -122,7 +126,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_icon(egui::IconData { rgba: icon.into_raw(), width, height })
         .with_inner_size([window_width, window_height])
-        .with_min_inner_size([1100.0, 700.0])
+        .with_min_inner_size(app::MIN_WINDOW_SIZE)
         .with_title(title.clone());
     if shot.is_some() {
         viewport = viewport.with_active(false);
@@ -131,7 +135,8 @@ fn main() -> eframe::Result<()> {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
+    // Opened in the middle of the monitor; `App` makes it smaller there if the monitor is smaller.
+    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
     eframe::run_native(
         &title,
         options,

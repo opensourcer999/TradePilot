@@ -1,25 +1,27 @@
-//! Texts for the log and the screens about a failed HTTP request, without the address. `ureq` writes the whole address with its query
-//! into an error (`https://host/path?q=...&de=...`); a webhook address carries its secret, the translation service gets the text and an
-//! optional contact address in the query, and none of that belongs in a log.
+//! The HTTP client of the app and the texts for the log and the screens about a failed request, without the address: `ureq` writes the
+//! address into some errors, a webhook address carries its secret, and the translation service gets the text and an optional contact
+//! address in the query. None of that belongs in a log.
+
+use std::time::Duration;
+
+/// A client whose requests end after `limit`, the reading of the answer included. It connects directly: proxy variables of the
+/// environment are ignored, so a signal to the receiver on this computer never takes a detour.
+#[must_use]
+pub fn client(limit: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(limit)).proxy(None).build().new_agent()
+}
 
 /// The reason a request failed, in words and without the address: `HTTP 429` for an answer with an error status, the kind of the
 /// failure (and what it says) for a connection that did not work.
 #[must_use]
 pub fn error_text(error: &ureq::Error) -> String {
     match error {
-        ureq::Error::Status(code, _) => format!("HTTP {code}"),
-        ureq::Error::Transport(transport) => {
-            let mut text = transport.kind().to_string();
-            if let Some(message) = transport.message() {
-                text.push_str(": ");
-                text.push_str(message);
-            }
-            if let Some(source) = std::error::Error::source(transport) {
-                text.push_str(": ");
-                text.push_str(&source.to_string());
-            }
-            text
-        }
+        ureq::Error::StatusCode(code) => format!("HTTP {code}"),
+        ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => "the address is not valid".to_string(),
+        // The part after the colon can hold the address of a redirect.
+        ureq::Error::Protocol(reason) => format!("protocol: {}", reason.to_string().split(':').next().unwrap_or_default()),
+        ureq::Error::Io(reason) => format!("network error: {reason}"),
+        other => other.to_string(),
     }
 }
 
@@ -36,25 +38,9 @@ pub fn host_of(url: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
-    #[test]
-    fn a_failed_connection_is_described_without_its_address_and_query() {
-        let error = ureq::get("http://127.0.0.1:9/get")
-            .query("q", "SECRET NEWS TEXT")
-            .query("de", "private@example.com")
-            .timeout(Duration::from_secs(2))
-            .call()
-            .expect_err("nothing listens on the port");
-        let text = error_text(&error);
-        for secret in ["SECRET", "private", "127.0.0.1", "q=", "http"] {
-            assert!(!text.contains(secret), "{text}");
-        }
-        assert!(text.contains("Connection Failed"), "{text}");
-    }
-
-    #[test]
-    fn an_answer_with_an_error_status_is_described_by_its_code() {
+    /// A server on this computer that gives one request the answer `answer`; the result is its port.
+    fn answering(answer: &'static str) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
         let port = listener.local_addr().expect("its address").port();
         std::thread::spawn(move || {
@@ -62,11 +48,65 @@ mod tests {
             if let Ok((mut stream, _)) = listener.accept() {
                 let mut buffer = [0_u8; 1024];
                 let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(answer.as_bytes());
             }
         });
-        let error = ureq::get(&format!("http://127.0.0.1:{port}/get?q=SECRET")).timeout(Duration::from_secs(2)).call().expect_err("the answer is an error");
+        port
+    }
+
+    #[test]
+    fn a_failed_connection_is_described_without_its_address_and_query() {
+        let error = client(Duration::from_secs(5))
+            .get("http://127.0.0.1:9/get")
+            .query("q", "SECRET NEWS TEXT")
+            .query("de", "private@example.com")
+            .call()
+            .expect_err("nothing listens on the port");
+        let text = error_text(&error);
+        for secret in ["SECRET", "private", "127.0.0.1", "q=", "http"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert_ne!(text, "");
+    }
+
+    #[test]
+    fn an_answer_with_an_error_status_is_described_by_its_code() {
+        let port = answering("HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let error = client(Duration::from_secs(2)).get(format!("http://127.0.0.1:{port}/get?q=SECRET")).call().expect_err("the answer is an error");
         assert_eq!(error_text(&error), "HTTP 429");
+    }
+
+    #[test]
+    fn an_invalid_address_is_not_repeated_in_the_text() {
+        for address in ["hooks.example.com/SECRET", "/SECRET", "ftp://example.com/SECRET", "https://exa mple.com/SECRET", ""] {
+            let error = client(Duration::from_secs(2)).post(address).send("{}").expect_err("the address is not valid");
+            let text = error_text(&error);
+            assert!(!text.is_empty() && !text.contains("SECRET") && !text.contains("example"), "{address}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_target_of_a_malformed_redirect_is_not_repeated_in_the_text() {
+        let port = answering("HTTP/1.1 302 Found\r\nLocation: http://exa mple.com/SECRET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let error = client(Duration::from_secs(2)).get(format!("http://127.0.0.1:{port}/")).call().expect_err("the redirect leads nowhere");
+        let text = error_text(&error);
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_ends_in_a_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("its address").port();
+        let error = client(Duration::from_millis(200)).get(format!("http://127.0.0.1:{port}/")).call().expect_err("nobody answers");
+        assert!(error_text(&error).contains("timeout"), "{}", error_text(&error));
+    }
+
+    /// Needs the internet: `cargo test -- --ignored https`.
+    #[test]
+    #[ignore = "needs the internet"]
+    fn an_https_address_can_be_read() {
+        let answer = client(Duration::from_secs(10)).get("https://example.com/").call().expect("the site answers");
+        assert_eq!(answer.status().as_u16(), 200);
     }
 
     #[test]

@@ -326,16 +326,18 @@ pub fn parse_contract_data(fields: &[String], server_version: i32) -> Option<Con
     Some(ContractData { req_id, con_id, symbol, sec_type, expiry, strike, right, exchange, currency, local_symbol, trading_class })
 }
 
-/// `IBApi.EDecoder.TickOptionComputationEvent`: ticker id, tick type and the option's delta.
+/// `IBApi.EDecoder.TickOptionComputationEvent`: ticker id, tick type, the option's delta and its implied volatility.
 /// The leading version field is gone from server version 156 on, where a `tickAttrib` follows
-/// the tick type instead. TWS sends -2 for "delta not computed", reported here as `None`.
+/// the tick type instead; both layouts have the implied volatility at index 4 and the delta at 5. TWS sends -2 for "delta not
+/// computed" and -1 for "volatility not computed", both reported here as `None` (a volatility is only taken when above 0).
 #[must_use]
-pub fn parse_option_delta(fields: &[String], server_version: i32) -> Option<(i32, i32, Option<f64>)> {
-    let (ticker_index, delta_index) = if server_version >= 156 { (1, 5) } else { (2, 5) };
+pub fn parse_option_delta(fields: &[String], server_version: i32) -> Option<(i32, i32, Option<f64>, Option<f64>)> {
+    let ticker_index = if server_version >= 156 { 1 } else { 2 };
     let ticker_id: i32 = fields.get(ticker_index)?.parse().ok()?;
     let tick_type: i32 = fields.get(ticker_index + 1)?.parse().ok()?;
-    let delta = fields.get(delta_index)?.parse::<f64>().ok().filter(|d| d.total_cmp(&-2.0).is_ne() && d.is_finite());
-    Some((ticker_id, tick_type, delta))
+    let implied_vol = fields.get(4).and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0 && v.is_finite());
+    let delta = fields.get(5)?.parse::<f64>().ok().filter(|d| d.total_cmp(&-2.0).is_ne() && d.is_finite());
+    Some((ticker_id, tick_type, delta, implied_vol))
 }
 
 /// `IBApi.EDecoder.SecurityDefinitionOptionParameterEvent`'s real field order: reqId, exchange,

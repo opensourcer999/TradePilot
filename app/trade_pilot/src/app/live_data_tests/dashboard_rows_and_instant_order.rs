@@ -1,6 +1,7 @@
 //! Executions and rows of the Dashboard, notices, the CSV, and the Instant Order page.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 #[test]
 fn executions_are_listed_newest_first_and_equal_times_keep_the_later_one_on_top() {
@@ -242,7 +243,7 @@ fn every_warning_reason_has_its_own_switch_on_the_settings_page() {
 
 #[test]
 fn a_refusal_fades_after_five_seconds_but_a_newer_status_stays() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let ctx = egui::Context::default();
     app.show_notice("Not sent: no trade found".into());
     app.expire_notice(&ctx);
@@ -261,7 +262,7 @@ fn a_refusal_fades_after_five_seconds_but_a_newer_status_stays() {
 
 #[test]
 fn a_stop_that_covers_fewer_contracts_than_the_trade_holds_is_logged_once_and_shown_on_the_dashboard() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let mut trade: StoredTrade = serde_json::from_str(
         r#"{"day":"2026-11-19","opened":"","account":"DU1","symbol":"SPX","trade_type":"PutSpread","strikes":"7235/7225 P",
             "order_id":138,"qty":5,"multiplier":100,"price_open":"1.3","delta":0.0}"#,
@@ -287,7 +288,7 @@ fn a_stop_that_covers_fewer_contracts_than_the_trade_holds_is_logged_once_and_sh
 
 #[test]
 fn the_trades_of_the_day_are_exported_once_after_the_close_and_only_when_it_is_switched_on() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let after_close = chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(17, 0, 0).unwrap();
     app.clock = Box::new(crate::clock::TestClock::at_new_york(after_close));
     app.daily_csv_tick();
@@ -306,7 +307,7 @@ fn the_trades_of_the_day_are_exported_once_after_the_close_and_only_when_it_is_s
 
 #[test]
 fn the_csv_names_the_strategy_of_each_trade() {
-    let (mut app, _commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let mut trade: StoredTrade = serde_json::from_str(
         r#"{"day":"2026-11-19","opened":"","account":"DU1","symbol":"SPX","trade_type":"PutSpread","strikes":"7235/7225 P",
             "order_id":138,"qty":1,"multiplier":100,"price_open":"1.3","delta":0.0}"#,
@@ -322,7 +323,7 @@ fn the_csv_names_the_strategy_of_each_trade() {
 
 #[test]
 fn enter_trade_without_a_found_trade_says_why_none_was_found() {
-    let (mut app, commands) = app_with_a_chain_and_a_template(SCHEDULE_EXPIRY, 0);
+    let (mut app, commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     for underlying in &mut app.chains.underlyings {
         underlying.price = None;
     }
@@ -389,7 +390,7 @@ fn a_filled_instant_option_order_becomes_a_trade_on_the_dashboard() {
     app.poll_tws();
     assert_eq!(app.trades_stored.len(), 1);
     let trade = &app.trades_stored[0];
-    assert_eq!((trade.trade_type.as_str(), trade.strikes.as_str(), trade.qty, trade.expiry.as_str()), ("ShortPut", "7400 P", 2, "20261113"));
+    assert_eq!((trade.trade_type.as_str(), trade.strikes.as_str(), trade.qty, trade.expiry.as_str()), ("ShortPut", "7400 P", 2, expiry(-3).as_str()));
     assert_eq!((trade.price_open, trade.multiplier), (Decimal::new(145, 2), 100), "a sold option is a credit trade");
     assert!(trade.short_put.is_some() && trade.long_put.is_none());
     assert_eq!(app.trades_today.len(), 1, "it is on the Dashboard");
@@ -412,7 +413,7 @@ fn a_bought_instant_option_is_a_debit_trade_and_a_buy_that_closes_a_short_is_not
     let (mut app, _commands) = app_with_a_sent_instant_option("BUY", "P");
     app.trades_stored.push(StoredTrade {
         account: "DU1234567".into(),
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         short_put: Some(StoredLeg { con_id: 1, strike: "7400".into() }),
         ..stored_put_spread()
     });
@@ -441,7 +442,7 @@ fn a_limit_price_with_a_decimal_comma_is_accepted_and_a_rejection_is_shown() {
     app.session.account_is_paper = Some(true);
     app.next_order_id = Some(1);
     app.instant.sec_type = "OPT".into();
-    app.instant.expiry = "20261113".into();
+    app.instant.expiry = expiry(-3);
     app.instant.strike = "7400".into();
     app.instant.right = "P".into();
     app.instant.qty = "1".into();
@@ -463,7 +464,7 @@ fn a_limit_price_with_a_decimal_comma_is_accepted_and_a_rejection_is_shown() {
     let sent = drain(&commands);
     let Some(TwsCommand::PlaceOrder { contract, order, .. }) = sent.first() else { panic!("order not built: {:?}", app.instant.order_error) };
     assert!((order.lmt_price - 0.05).abs() < 1e-12);
-    assert_eq!((contract.last_trade_date_or_contract_month.as_str(), contract.strike), ("20261113", 7400.0));
+    assert_eq!((contract.last_trade_date_or_contract_month.as_str(), contract.strike), (expiry(-3).as_str(), 7400.0));
 }
 
 #[test]
@@ -513,14 +514,14 @@ fn instant_order_fetch_goes_from_contract_lookup_to_expiries_and_strikes() {
             underlying_con_id: 416_904,
             trading_class: "SPXW".into(),
             multiplier: "100".into(),
-            expirations: vec!["20261116".into(), "20261113".into()],
+            expirations: vec![expiry(0), expiry(-3)],
             strikes: vec![7500.0, 7495.0],
         })
         .unwrap();
     app.tws_sender.send(TwsEvent::OptionParamsEnd { req_id: params_id }).unwrap();
     app.poll_tws();
-    assert_eq!(app.instant.option_expirations, ["20261113", "20261116"]);
-    assert_eq!(app.instant.option_strikes, [7495.0, 7500.0]);
+    assert_eq!(app.instant.params.expirations, [expiry(-3), expiry(0)]);
+    assert_eq!(app.instant.params.strikes, [7495.0, 7500.0]);
 }
 
 #[test]
@@ -536,8 +537,40 @@ fn a_failed_instant_order_lookup_shows_the_tws_reason() {
         .unwrap();
     app.tws_sender.send(TwsEvent::RequestError { req_id, code: 200, message: "No security definition has been found for the request".into() }).unwrap();
     app.poll_tws();
-    assert_eq!(app.instant.option_params_status, "TWS 200: No security definition has been found for the request");
-    assert_eq!(app.instant.contract_details_req_id, None);
+    assert_eq!(app.option_lookup_text(&LookupFor::InstantOrder), "TWS 200: No security definition has been found for the request");
+    assert!(!app.instant.params.is_running());
+}
+
+/// Answers the expiry lookup the first SPX price starts: the contract id of SPX, then `expirations`.
+fn answer_spx_expiry_lookup(app: &mut App, commands: &mpsc::Receiver<TwsCommand>, expirations: &[String]) {
+    let resolve = drain(commands)
+        .into_iter()
+        .find_map(|c| match c {
+            TwsCommand::RequestContractDetails { req_id, contract } if contract.sec_type == "IND" => Some(req_id),
+            _ => None,
+        })
+        .expect("the contract id of SPX is looked up");
+    let mut index = spx_option(resolve, 416_904, "", 0.0, "");
+    index.sec_type = "IND".into();
+    app.tws_sender.send(TwsEvent::ContractDetails(index)).unwrap();
+    app.poll_tws();
+    let params_id = drain(commands)
+        .into_iter()
+        .find_map(|c| if let TwsCommand::RequestOptionParams { req_id, underlying_con_id: 416_904, .. } = c { Some(req_id) } else { None })
+        .expect("the expiries are asked for");
+    let tws = app.tws_sender.clone();
+    tws.send(TwsEvent::OptionParams {
+        req_id: params_id,
+        exchange: "CBOE".into(),
+        underlying_con_id: 416_904,
+        trading_class: "SPXW".into(),
+        multiplier: "100".into(),
+        expirations: expirations.to_vec(),
+        strikes: vec![6600.0, 6650.0],
+    })
+    .unwrap();
+    tws.send(TwsEvent::OptionParamsEnd { req_id: params_id }).unwrap();
+    app.poll_tws();
 }
 
 #[test]
@@ -557,9 +590,13 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     let (spx_id, spx) = &underlying[0];
     assert_eq!((spx.symbol.as_str(), spx.sec_type.as_str(), spx.exchange.as_str()), ("SPX", "IND", "CBOE"));
 
-    // First price -> one OPT/SMART lookup for today's 0 DTE expiry (or none on a weekend).
+    // First price -> the expiries of SPX are looked up (its contract id, then the expiries), and the nearest one is loaded.
     app.tws_sender.send(TwsEvent::TickPrice { ticker_id: *spx_id, tick_type: TICK_LAST, price: 6700.0 }).unwrap();
     app.poll_tws();
+    let today = test_today();
+    let expiry = today.format("%Y%m%d").to_string();
+    answer_spx_expiry_lookup(&mut app, &commands, &[expiry.clone(), (today + chrono::Duration::days(400)).format("%Y%m%d").to_string()]);
+    let tws = app.tws_sender.clone();
     let lookups: Vec<(i32, IbContract)> = drain(&commands)
         .into_iter()
         .filter_map(|c| match c {
@@ -567,11 +604,6 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
             _ => None,
         })
         .collect();
-    let today = test_today();
-    let Some(expiry) = expiry_for_dte(today, 0) else {
-        assert!(lookups.is_empty(), "no 0 DTE lookup on a weekend");
-        return;
-    };
     assert_eq!(lookups.len(), 1);
     let (lookup_id, lookup) = &lookups[0];
     assert_eq!(
@@ -580,7 +612,7 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     );
 
     // Contracts arrive; one inside the put window, one far outside, one AM-settled SPX.
-    let tws = app.tws_sender.clone();
+
     tws.send(TwsEvent::ContractDetails(spx_option(*lookup_id, 11, "P", 6600.0, &expiry))).unwrap();
     tws.send(TwsEvent::ContractDetails(spx_option(*lookup_id, 12, "P", 6000.0, &expiry))).unwrap();
     let mut monthly = spx_option(*lookup_id, 13, "P", 6650.0, &expiry);
@@ -606,7 +638,7 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
 
     tws.send(TwsEvent::TickPrice { ticker_id: *option_id, tick_type: TICK_BID, price: 1.2 }).unwrap();
     tws.send(TwsEvent::TickPrice { ticker_id: *option_id, tick_type: TICK_ASK, price: 1.4 }).unwrap();
-    tws.send(TwsEvent::OptionDelta { ticker_id: *option_id, tick_type: 13, delta: Some(-0.07) }).unwrap();
+    tws.send(TwsEvent::OptionDelta { ticker_id: *option_id, tick_type: 13, delta: Some(-0.07), implied_vol: None }).unwrap();
     app.poll_tws();
     let put = app.chains.contracts.iter().find(|c| c.con_id == 11).unwrap();
     assert_eq!((put.bid, put.ask, put.delta), (Some(1.2), Some(1.4), Some(-0.07)));

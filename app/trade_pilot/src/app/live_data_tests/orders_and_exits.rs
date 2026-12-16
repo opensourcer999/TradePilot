@@ -1,6 +1,7 @@
 //! The settings file, template orders, their fill attempts, stops, profit-target levels, stop adjustments, REL stops, stop bases, the kill switch and the reconnect.
 
 use super::*;
+use crate::clock::test_days::expiry;
 
 /// The switches of the settings file are grouped in the program, but the file keeps its flat keys
 /// (an older file loads, and an older version can read a newer file).
@@ -12,6 +13,61 @@ fn the_settings_file_keeps_its_flat_keys_with_grouped_switches() {
     assert!(!json.contains("time_flags") && !json.contains("alert_flags"), "{json}");
     let back: PersistedSettings = serde_json::from_str(&json).unwrap();
     assert!(back == blank_saved_settings());
+}
+
+/// An order for `quantity` contracts, for the risk checks of `try_submit_order` (what is ordered does not matter to them).
+fn order_of(quantity: f64) -> IbOrder {
+    IbOrder { action: "BUY".into(), total_quantity: quantity, ..IbOrder::default() }
+}
+
+/// Every order goes through `try_submit_order`; on a live account it allows at most the contracts of Settings
+/// `risk_max_contracts_live`, on a paper account the paper limit.
+#[test]
+fn a_live_order_over_the_contracts_per_order_limit_is_refused_and_not_sent() {
+    let (mut app, commands) = connected_app();
+    app.link.trading_live = true;
+    app.session.account_is_paper = Some(false);
+    app.settings.risk_max_contracts_live = 2;
+
+    assert_eq!(app.try_submit_order(1, IbContract::default(), order_of(2.0)), Ok(()), "at the limit");
+    assert!(matches!(drain(&commands).as_slice(), [TwsCommand::PlaceOrder { order_id: 1, .. }]));
+
+    let refused = app.try_submit_order(2, IbContract::default(), order_of(3.0));
+    let Err(OrderBlocked::Risk(reason)) = refused else { panic!("over the limit: {refused:?}") };
+    assert!(reason.contains("exceeds the configured limit of 2"), "{reason}");
+    assert!(drain(&commands).is_empty(), "nothing goes to TWS");
+
+    // The same order on a paper account counts against the paper limit only.
+    app.link.trading_live = false;
+    app.session.account_is_paper = Some(true);
+    assert_eq!(app.try_submit_order(3, IbContract::default(), order_of(3.0)), Ok(()));
+    assert!(matches!(drain(&commands).as_slice(), [TwsCommand::PlaceOrder { order_id: 3, .. }]));
+}
+
+#[test]
+fn a_refused_live_order_is_logged_with_the_reason() {
+    let (mut app, commands) = connected_app();
+    app.link.trading_live = true;
+    app.session.account_is_paper = Some(false);
+    app.settings.risk_max_contracts_live = 1;
+    assert!(app.submit_order(7, IbContract::default(), order_of(2.0)).is_err());
+    assert!(drain(&commands).is_empty());
+    assert!(app.log_lines.iter().any(|l| l.contains("WARNING: order 7 NOT sent") && l.contains("exceeds the configured limit of 1")), "{:?}", app.log_lines);
+}
+
+/// The slider value is kept within 1-10 (a settings file from before it existed has 0), and the live limit is never above the
+/// paper limit.
+#[test]
+fn the_live_limit_stays_within_the_slider_range_and_below_the_paper_limit() {
+    let limit = |paper: OrderRiskLimits, live: u32| live_risk_limits(paper, live).max_quantity.get();
+    let paper = default_risk_limits();
+    assert_eq!(limit(paper, 0), Decimal::ONE, "an old settings file loads as 1");
+    assert_eq!(limit(paper, 1), Decimal::ONE);
+    assert_eq!(limit(paper, 5), Decimal::from(5));
+    assert_eq!(limit(paper, 10), Decimal::from(10));
+    assert_eq!(limit(paper, 50), Decimal::from(10), "never above the slider's end");
+    let small_paper = OrderRiskLimits { max_quantity: core_types::Quantity::from_count(std::num::NonZeroU32::new(3).unwrap()) };
+    assert_eq!(limit(small_paper, 10), Decimal::from(3), "never above the paper limit");
 }
 
 #[test]
@@ -1092,16 +1148,16 @@ fn the_rel_settings_know_the_minutes_until_the_close_of_the_day_of_the_expiratio
     let trade = |expiry: &str| StoredTrade { expiry: expiry.into(), ..base.clone() };
     let at = |text: &str| chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap();
     // 14:00:30 on the day of the expiration: 119.5 minutes to 16:00, rounded up.
-    let rel = rel_settings(&template, &trade("20261116"), Some(Decimal::new(67000, 1)), at("2026-11-16 14:00:30"));
+    let rel = rel_settings(&template, &trade(&expiry(0)), Some(Decimal::new(67000, 1)), at("2026-11-16 14:00:30"));
     assert_eq!(rel.minutes_to_close, 120);
     assert_eq!((rel.limit, rel.offset, rel.itm, rel.itm_minutes, rel.itm_only, rel.guardrail), (Some(3.0), Some(0.25), Some(5), Some(20), true, true));
     assert_eq!((rel.offset_open, rel.offset_exp, rel.underlying_open.as_deref(), rel.early_close), (10, 8, Some("6700"), false));
     // An early-close day ends at 13:00: Friday after Thanksgiving.
-    let early = rel_settings(&template, &trade("20261127"), None, at("2026-11-27 11:30:00"));
+    let early = rel_settings(&template, &trade(&expiry(11)), None, at("2026-11-27 11:30:00"));
     assert_eq!((early.minutes_to_close, early.early_close, early.underlying_open), (90, true, None));
     // Another day, or after the close: no minutes, so no guardrail steps.
-    assert_eq!(rel_settings(&template, &trade("20261117"), None, at("2026-11-16 14:00:00")).minutes_to_close, 0);
-    assert_eq!(rel_settings(&template, &trade("20261116"), None, at("2026-11-16 17:00:00")).minutes_to_close, 0);
+    assert_eq!(rel_settings(&template, &trade(&expiry(1)), None, at("2026-11-16 14:00:00")).minutes_to_close, 0);
+    assert_eq!(rel_settings(&template, &trade(&expiry(0)), None, at("2026-11-16 17:00:00")).minutes_to_close, 0);
     assert_eq!(rel_settings(&template, &trade("garbage"), None, at("2026-11-16 14:00:00")).minutes_to_close, 0);
 }
 
@@ -1205,7 +1261,7 @@ fn untracked_closing_execution(exec_id: &str, order_id: i32, con_id: i32, strike
         exec_id: exec_id.into(),
         order_id,
         order_ref: String::new(),
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         sec_type: "OPT".into(),
         right: "P".into(),
         strike,
@@ -1254,7 +1310,7 @@ fn an_open_trade_with_no_position_left_and_no_matching_fill_stays_open_and_warns
         contract_id: "11".into(),
         symbol: "SPX".into(),
         security_type: "OPT".into(),
-        expiry: "20261113".into(),
+        expiry: expiry(-3),
         strike: 6650.0,
         right: "P".into(),
         multiplier: Some(100.0),

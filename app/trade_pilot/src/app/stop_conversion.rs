@@ -202,6 +202,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::test_days::expiry;
 
     fn d(text: &str) -> Decimal {
         text.parse().unwrap()
@@ -253,10 +254,10 @@ mod tests {
     #[test]
     fn the_zero_dte_time_counts_on_the_expiration_day_only() {
         let at = |text: &str| chrono::NaiveTime::parse_from_str(text, "%H:%M").unwrap();
-        assert!(zero_dte_due(true, "20261120", "20261120", at("15:00"), (15, 0)));
-        assert!(!zero_dte_due(true, "20261120", "20261120", at("14:59"), (15, 0)));
-        assert!(!zero_dte_due(true, "20261121", "20261120", at("15:30"), (15, 0)), "expires later");
-        assert!(!zero_dte_due(false, "20261120", "20261120", at("15:30"), (15, 0)), "switched off");
+        assert!(zero_dte_due(true, &expiry(4), &expiry(4), at("15:00"), (15, 0)));
+        assert!(!zero_dte_due(true, &expiry(4), &expiry(4), at("14:59"), (15, 0)));
+        assert!(!zero_dte_due(true, &expiry(5), &expiry(4), at("15:30"), (15, 0)), "expires later");
+        assert!(!zero_dte_due(false, &expiry(4), &expiry(4), at("15:30"), (15, 0)), "switched off");
         assert!(before_time_of_day(at("14:59"), (15, 0)));
         assert!(!before_time_of_day(at("15:00"), (15, 0)));
         assert_eq!(conversion_price(" 0,05 "), Some(d("0.05")));

@@ -107,6 +107,9 @@ pub const KEPT_EXIT_WAIT: Duration = Duration::from_secs(60);
 pub struct WatchState {
     pub profit_target: ProfitTargetWatch,
     pub sustained: Sustained,
+    /// The market data gaps seen at the last look (`DataGap::key`), and those reported as a warning with their text.
+    pub data_gaps_seen: Vec<String>,
+    pub data_gaps_reported: Vec<(String, String)>,
     /// The order that closed each finished trade (by `StoredTrade::key`): a different exit order of the same trade filling
     /// afterwards is an over fill.
     pub closed_by: HashMap<String, i32>,
