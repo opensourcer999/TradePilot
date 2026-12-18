@@ -1,5 +1,6 @@
 //! The Conditions page and the conditions file: the list, the editor and the snapshot a condition is checked against.
 
+use super::engine::Engine;
 use super::{
     card_bg, condition_editor, condition_summary, conditions_path, data_table_rows, dec, early_close, empty_state, evaluate_condition, load_conditions,
     muted_text, next_selection, session_minutes, stored_record, upsert_condition, write_to, App, ConditionForm, ConditionState, Decimal, QuoteRow, RichText,
@@ -12,8 +13,9 @@ impl App {
     /// reported in the log and on the Conditions page instead of ending up as an empty list that the next
     /// save would write over.
     pub(super) fn load_mode_conditions(&mut self, live: bool) {
-        let loaded = load_conditions(live, &self.clock.local().format("%Y%m%d-%H%M%S").to_string());
-        self.conditions = ConditionState { list: loaded.items, load_problem: loaded.problem, save_blocked: loaded.save_blocked, ..ConditionState::default() };
+        let loaded = load_conditions(live, &self.engine.clock.local().format("%Y%m%d-%H%M%S").to_string());
+        self.engine.conditions = loaded.items;
+        self.conditions = ConditionState { load_problem: loaded.problem, save_blocked: loaded.save_blocked, ..ConditionState::default() };
         if let Some(problem) = &self.conditions.load_problem {
             let message = format!("WARNING: conditions: {problem}");
             self.log(&message);
@@ -31,7 +33,7 @@ impl App {
         if cfg!(test) {
             return;
         }
-        let result = conditions_path(self.link.trading_live).and_then(|path| write_to(&path, &self.conditions.list));
+        let result = conditions_path(self.engine.link.trading_live).and_then(|path| write_to(&path, &self.engine.conditions));
         if let Err(error) = result {
             let message = format!("The conditions could not be saved: {error}");
             self.log(&format!("WARNING: {message}"));
@@ -41,11 +43,11 @@ impl App {
 
     /// "Save Condition": stores the condition, or keeps the page open with the faulty fields outlined.
     pub(super) fn save_condition_form(&mut self, form: ConditionForm) {
-        let other_names: Vec<String> = self.conditions.list.iter().filter(|c| c.id != form.id).map(|c| c.name.clone()).collect();
+        let other_names: Vec<String> = self.engine.conditions.iter().filter(|c| c.id != form.id).map(|c| c.name.clone()).collect();
         match form.to_condition(&other_names) {
             Ok(condition) => {
                 let name = condition.name.clone();
-                let id = upsert_condition(&mut self.conditions.list, condition);
+                let id = upsert_condition(&mut self.engine.conditions, condition);
                 self.conditions.selected = Some(id);
                 self.conditions.errors.clear();
                 self.save_conditions();
@@ -64,7 +66,7 @@ impl App {
 
     /// Opens the Add/Edit page for the condition `id`.
     fn edit_condition(&mut self, id: u32, duplicate: bool) {
-        let Some(condition) = self.conditions.list.iter().find(|c| c.id == id) else {
+        let Some(condition) = self.engine.conditions.iter().find(|c| c.id == id) else {
             return;
         };
         self.conditions.editing = Some(ConditionForm::from_condition(condition, duplicate));
@@ -73,14 +75,16 @@ impl App {
 
     /// Deletes a condition, unless a schedule still uses it (then the status line says which).
     pub(super) fn delete_condition(&mut self, id: u32) {
-        if let Some(schedule) = self.schedule.list.iter().find(|s| s.condition_id == id) {
-            let message =
-                format!("The condition is used by the schedule {} and is not deleted - choose another condition there first", self.schedule_label(schedule));
+        if let Some(schedule) = self.engine.schedule.list.iter().find(|s| s.condition_id == id) {
+            let message = format!(
+                "The condition is used by the schedule {} and is not deleted - choose another condition there first",
+                self.engine.schedule_label(schedule)
+            );
             self.log(&message);
             self.conditions.status = Some(message);
             return;
         }
-        if let Some(template) = self.templates.iter().find(|t| !t.list_flags.is_deleted && i64::from(t.exit_condition_id) == i64::from(id)) {
+        if let Some(template) = self.engine.templates.iter().find(|t| !t.list_flags.is_deleted && i64::from(t.exit_condition_id) == i64::from(id)) {
             let message = format!(
                 "The condition is the early exit condition of the template {} and is not deleted - choose another condition there first",
                 template.name
@@ -89,12 +93,102 @@ impl App {
             self.conditions.status = Some(message);
             return;
         }
-        self.conditions.list.retain(|c| c.id != id);
+        self.engine.conditions.retain(|c| c.id != id);
         self.conditions.selected = None;
         self.save_conditions();
         self.log(&format!("Condition {id} deleted"));
     }
 
+    /// The Conditions page: the list, or the Add/Edit page.
+    pub(super) fn conditions_page(&mut self, ui: &mut egui::Ui) {
+        if let Some(mut form) = self.conditions.editing.take() {
+            ui.heading(RichText::new(self.tr("Trade Conditions", "Trade-Bedingungen")).color(self.engine.heading_color()));
+            ui.add_space(8.0);
+            let errors = self.conditions.errors.clone();
+            let scroll_to_error = std::cell::Cell::new(self.conditions.error_scroll);
+            let data = condition_editor::EditorData { errors: &errors, scroll_to_error: &scroll_to_error };
+            let outcome = condition_editor::editor_page(ui, &mut form, &data);
+            self.conditions.error_scroll = scroll_to_error.get();
+            match outcome {
+                condition_editor::EditorOutcome::Keep => self.conditions.editing = Some(form),
+                condition_editor::EditorOutcome::Save => self.save_condition_form(form),
+                condition_editor::EditorOutcome::Cancel => self.conditions.errors.clear(),
+            }
+            return;
+        }
+        ui.heading(RichText::new(self.tr("Trade Conditions", "Trade-Bedingungen")).color(self.engine.heading_color()));
+        ui.add_space(8.0);
+        if let Some(problem) = &self.conditions.load_problem {
+            ui.colored_label(
+                RED,
+                format!("{}: {problem}", self.tr("The conditions file could not be loaded", "Die Bedingungs-Datei konnte nicht geladen werden")),
+            );
+            ui.add_space(6.0);
+        }
+        let selected = self.conditions.selected.filter(|id| self.engine.conditions.iter().any(|c| c.id == *id));
+        egui::Frame::none().fill(card_bg()).inner_margin(egui::vec2(10.0, 8.0)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(crate::widgets::MetalButton::new(self.tr("+ Add", "+ Hinzufügen"))).clicked() {
+                    self.conditions.editing = Some(ConditionForm::new_default());
+                    self.conditions.errors.clear();
+                }
+                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Edit", "Bearbeiten"))).clicked() {
+                    if let Some(id) = selected {
+                        self.edit_condition(id, false);
+                    }
+                }
+                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Copy", "Kopieren"))).clicked() {
+                    if let Some(id) = selected {
+                        self.edit_condition(id, true);
+                    }
+                }
+                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Delete", "Löschen"))).clicked() {
+                    if let Some(id) = selected {
+                        self.delete_condition(id);
+                    }
+                }
+            });
+        });
+        if let Some(status) = &self.conditions.status {
+            ui.colored_label(muted_text(), status.as_str());
+        }
+        ui.add_space(8.0);
+        if self.engine.conditions.is_empty() {
+            empty_state(
+                ui,
+                self.tr("No saved trade conditions yet", "Noch keine gespeicherten Bedingungen"),
+                self.tr(
+                    "Use Add to create one. A schedule can check it before it enters its trade.",
+                    "Mit Hinzufügen eine erstellen. Ein Zeitplan kann sie prüfen, bevor er seinen Trade eingibt.",
+                ),
+            );
+            return;
+        }
+        let columns = [
+            TableColumn::new("Name", 2.0, false),
+            TableColumn::new(self.tr("Rules", "Regeln"), 5.0, false),
+            TableColumn::new(self.tr("Used by", "Verwendet von"), 1.2, true),
+        ];
+        let rows: Vec<Vec<TableCell>> = self
+            .engine
+            .conditions
+            .iter()
+            .map(|c| {
+                let used = self.engine.schedule.list.iter().filter(|s| s.condition_id == c.id).count();
+                vec![TableCell::new(c.name.clone()), TableCell::new(condition_summary(c)), TableCell::new(used.to_string())]
+            })
+            .collect();
+        let position = selected.and_then(|id| self.engine.conditions.iter().position(|c| c.id == id));
+        let clicks = data_table_rows(ui, "conditions_table", &columns, &rows, position);
+        let id_of = |index: Option<usize>| index.and_then(|i| self.engine.conditions.get(i)).map(|c| c.id);
+        self.conditions.selected = next_selection(self.conditions.selected, clicks, |index| id_of(Some(index)));
+        if let Some(id) = id_of(clicks.double_clicked) {
+            self.edit_condition(id, false);
+        }
+    }
+}
+
+impl Engine {
     /// The total delta of every open trade, for the delta totals of the conditions. Every open trade is valued, so
     /// `with_bars` asks for it only when a rule of the condition uses a delta total.
     pub(super) fn open_deltas(&self) -> Vec<crate::condition::OpenDelta> {
@@ -138,7 +232,7 @@ impl App {
     /// `market_data_warning`) are not used: the answer is `Retry`.
     pub(super) fn check_schedule_condition(&mut self, condition_id: u32, run_id: u32, symbol: &str, account: &str) -> Verdict {
         let tag = format!("Schedule run {run_id}");
-        let Some(condition) = self.conditions.list.iter().find(|c| c.id == condition_id).cloned() else {
+        let Some(condition) = self.conditions.iter().find(|c| c.id == condition_id).cloned() else {
             self.log(&format!("{tag}: condition {condition_id} does not exist - treated as false"));
             return Verdict::Fail;
         };
@@ -153,93 +247,5 @@ impl App {
             self.log(&format!("{tag}: {line}"));
         }
         evaluation.verdict
-    }
-
-    /// The Conditions page: the list, or the Add/Edit page.
-    pub(super) fn conditions_page(&mut self, ui: &mut egui::Ui) {
-        if let Some(mut form) = self.conditions.editing.take() {
-            ui.heading(RichText::new(self.tr("Trade Conditions", "Trade-Bedingungen")).color(self.heading_color()));
-            ui.add_space(8.0);
-            let errors = self.conditions.errors.clone();
-            let scroll_to_error = std::cell::Cell::new(self.conditions.error_scroll);
-            let data = condition_editor::EditorData { errors: &errors, scroll_to_error: &scroll_to_error };
-            let outcome = condition_editor::editor_page(ui, &mut form, &data);
-            self.conditions.error_scroll = scroll_to_error.get();
-            match outcome {
-                condition_editor::EditorOutcome::Keep => self.conditions.editing = Some(form),
-                condition_editor::EditorOutcome::Save => self.save_condition_form(form),
-                condition_editor::EditorOutcome::Cancel => self.conditions.errors.clear(),
-            }
-            return;
-        }
-        ui.heading(RichText::new(self.tr("Trade Conditions", "Trade-Bedingungen")).color(self.heading_color()));
-        ui.add_space(8.0);
-        if let Some(problem) = &self.conditions.load_problem {
-            ui.colored_label(
-                RED,
-                format!("{}: {problem}", self.tr("The conditions file could not be loaded", "Die Bedingungs-Datei konnte nicht geladen werden")),
-            );
-            ui.add_space(6.0);
-        }
-        let selected = self.conditions.selected.filter(|id| self.conditions.list.iter().any(|c| c.id == *id));
-        egui::Frame::none().fill(card_bg()).inner_margin(egui::vec2(10.0, 8.0)).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add(crate::widgets::MetalButton::new(self.tr("+ Add", "+ Hinzufügen"))).clicked() {
-                    self.conditions.editing = Some(ConditionForm::new_default());
-                    self.conditions.errors.clear();
-                }
-                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Edit", "Bearbeiten"))).clicked() {
-                    if let Some(id) = selected {
-                        self.edit_condition(id, false);
-                    }
-                }
-                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Copy", "Kopieren"))).clicked() {
-                    if let Some(id) = selected {
-                        self.edit_condition(id, true);
-                    }
-                }
-                if ui.add_enabled(selected.is_some(), crate::widgets::MetalButton::new(self.tr("Delete", "Löschen"))).clicked() {
-                    if let Some(id) = selected {
-                        self.delete_condition(id);
-                    }
-                }
-            });
-        });
-        if let Some(status) = &self.conditions.status {
-            ui.colored_label(muted_text(), status.as_str());
-        }
-        ui.add_space(8.0);
-        if self.conditions.list.is_empty() {
-            empty_state(
-                ui,
-                self.tr("No saved trade conditions yet", "Noch keine gespeicherten Bedingungen"),
-                self.tr(
-                    "Use Add to create one. A schedule can check it before it enters its trade.",
-                    "Mit Hinzufügen eine erstellen. Ein Zeitplan kann sie prüfen, bevor er seinen Trade eingibt.",
-                ),
-            );
-            return;
-        }
-        let columns = [
-            TableColumn::new("Name", 2.0, false),
-            TableColumn::new(self.tr("Rules", "Regeln"), 5.0, false),
-            TableColumn::new(self.tr("Used by", "Verwendet von"), 1.2, true),
-        ];
-        let rows: Vec<Vec<TableCell>> = self
-            .conditions
-            .list
-            .iter()
-            .map(|c| {
-                let used = self.schedule.list.iter().filter(|s| s.condition_id == c.id).count();
-                vec![TableCell::new(c.name.clone()), TableCell::new(condition_summary(c)), TableCell::new(used.to_string())]
-            })
-            .collect();
-        let position = selected.and_then(|id| self.conditions.list.iter().position(|c| c.id == id));
-        let clicks = data_table_rows(ui, "conditions_table", &columns, &rows, position);
-        let id_of = |index: Option<usize>| index.and_then(|i| self.conditions.list.get(i)).map(|c| c.id);
-        self.conditions.selected = next_selection(self.conditions.selected, clicks, |index| id_of(Some(index)));
-        if let Some(id) = id_of(clicks.double_clicked) {
-            self.edit_condition(id, false);
-        }
     }
 }

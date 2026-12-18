@@ -17,8 +17,8 @@ use crate::records::{RelSettings, StopAdjustment, StopAdjustments, StoredExecuti
 use crate::templates::{OrderSwitches, TradeTemplate};
 use crate::trade_entry::{Action, ComboLegSpec};
 use crate::trade_type::TradeType;
-use broker::{IbComboLeg, IbCondition, IbContract, IbOrder, OrderConditionFlags, OrderHandling};
 use chrono::{Duration, NaiveDate};
+use ib_types::{IbComboLeg, IbCondition, IbContract, IbOrder, OrderConditionFlags, OrderHandling};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
@@ -364,7 +364,7 @@ pub fn leg_prices(trade: &StoredTrade, executions: &[StoredExecution]) -> LegPri
             .iter()
             .filter(|e| e.con_id == con_id && crate::trade_rebuild::opening_order_id(&e.order_ref) == Some(trade.order_id))
             .try_fold((Decimal::ZERO, Decimal::ZERO), |(value, qty), e| {
-                let (price, size) = (dec(e.price)?, dec(e.quantity)?);
+                let (price, size) = (e.price, e.quantity);
                 Some((value.checked_add(price.checked_mul(size)?)?, qty.checked_add(size)?))
             })?;
         (qty > Decimal::ZERO).then(|| value.checked_div(qty)).flatten()
@@ -504,8 +504,8 @@ pub fn guardrails(trade: &StoredTrade, rel: &RelSettings) -> Vec<Rail> {
         if !rel.guardrail || rel.minutes_to_close <= 0 {
             return None;
         }
-        let put = matches!(trade.trade_type.as_str(), "ShortPut" | "PutSpread");
-        let call = matches!(trade.trade_type.as_str(), "ShortCall" | "CallSpread");
+        let put = matches!(trade.kind(), Some(TradeType::ShortPut | TradeType::PutSpread));
+        let call = matches!(trade.kind(), Some(TradeType::ShortCall | TradeType::CallSpread));
         let strike: Decimal = if put {
             trade.short_put.as_ref()?
         } else if call {
@@ -582,7 +582,7 @@ pub fn rel_conditions(trade: &StoredTrade, option_con_id: i32, stop_price: Decim
                 let leg = custom.iter().find(|l| l.con_id == option_con_id)?;
                 (leg.right == "P", leg.strike.parse().ok()?)
             } else {
-                let put_side = matches!(trade.trade_type.as_str(), "PutSpread" | "ShortPut" | "LongPut" | "PutCalendar");
+                let put_side = matches!(trade.kind(), Some(TradeType::PutSpread | TradeType::ShortPut | TradeType::LongPut | TradeType::PutCalendar));
                 let leg = if put_side { trade.short_put.as_ref().or(trade.long_put.as_ref()) } else { trade.short_call.as_ref().or(trade.long_call.as_ref()) }?;
                 (put_side, leg.strike.parse().ok()?)
             };
@@ -1133,10 +1133,7 @@ mod tests {
     use crate::records::StoredLeg;
     use crate::templates::StopSwitches;
     use crate::test_days::{day_text, expiry};
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[test]
     fn a_template_exit_is_a_time_of_the_day_or_minutes_after_the_fill() {
@@ -1787,10 +1784,10 @@ mod tests {
             sec_type: "OPT".into(),
             expiry: expiry(0),
             right: "P".into(),
-            strike: 6600.0,
+            strike: d("6600.0"),
             side: side.into(),
-            quantity: qty,
-            price,
+            quantity: crate::pricing::dec(qty).unwrap(),
+            price: crate::pricing::dec(price).unwrap(),
         }
     }
 
@@ -2164,7 +2161,7 @@ mod tests {
         let mut other = exit_orders(&trade, &t, &prices, &legs, "20261110", 11, 12, 13, trade.qty).unwrap().stop.unwrap();
         let unknown = StoredTrade { symbol: "XYZ".into(), ..trade };
         assert!(!attach_rel_conditions(&mut other, &unknown, 2, d("0.9"), &RelSettings { itm: Some(5), ..RelSettings::default() }, 0));
-        assert_eq!(other.conditions, [] as [broker::IbCondition; 0]);
+        assert_eq!(other.conditions, [] as [ib_types::IbCondition; 0]);
     }
 
     #[test]

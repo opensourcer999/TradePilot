@@ -314,6 +314,14 @@ pub struct TradeTemplate {
     pub list_flags: ListSwitches,
 }
 
+impl TradeTemplate {
+    /// The type of the template; `None` for a type text that is no known type.
+    #[must_use]
+    pub fn kind(&self) -> Option<crate::trade_type::TradeType> {
+        crate::trade_type::TradeType::parse(&self.trade_type)
+    }
+}
+
 /// The `.tpt` export file (JSON). This app
 /// has no conditions or schedules yet, so those lists are carried as raw JSON and left empty on
 /// export.

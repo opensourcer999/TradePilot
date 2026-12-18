@@ -35,9 +35,41 @@ pub fn host_of(url: &str) -> &str {
     host.split_once(':').map_or(host, |(name, _)| name)
 }
 
+/// Whether `url` sends in plain text to another computer: `http://` to a host that is not this computer (`localhost` or a loopback
+/// address). What goes there can be read on the way.
+#[must_use]
+pub fn plain_text_to_another_computer(url: &str) -> bool {
+    let url = url.trim();
+    let Some((scheme, rest)) = url.split_once("://") else { return false };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    // An IPv6 address stands in brackets, as its colons would read as the port.
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed.split_once(']').map_or(bracketed, |(address, _)| address),
+        None => host_of(url),
+    };
+    let local = host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback());
+    !local
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_http_to_another_computer_is_named() {
+        assert!(plain_text_to_another_computer("http://hooks.example.com/trade"));
+        assert!(plain_text_to_another_computer(" HTTP://192.168.1.20:8080/x "));
+        assert!(!plain_text_to_another_computer("https://hooks.example.com/trade"));
+        assert!(!plain_text_to_another_computer("http://localhost:5000/hook"));
+        assert!(!plain_text_to_another_computer("http://127.0.0.1/hook"));
+        assert!(!plain_text_to_another_computer("http://[::1]:8080/hook"));
+        assert!(plain_text_to_another_computer("http://[2001:db8::1]/hook"));
+        assert!(!plain_text_to_another_computer(""));
+    }
 
     /// A server on this computer that gives one request the answer `answer`; the result is its port.
     fn answering(answer: &'static str) -> u16 {

@@ -647,7 +647,7 @@ impl TemplateForm {
         let mut form = Self {
             base: TradeTemplate::default(),
             symbol: "AAPL".into(),
-            trade_type: "CallCalendar".into(),
+            trade_type: TradeType::CallCalendar.as_str().into(),
             short_put: calendar_leg("Delta"),
             long_put: calendar_leg("Spread width"),
             short_call: calendar_leg("Delta"),
@@ -893,7 +893,7 @@ impl TemplateForm {
     fn load_entry_and_legs(&mut self, t: &TradeTemplate) {
         self.dte_all = t.short_call_dte.to_string();
         self.entry.exact_dte = !t.leg_dte_a.dte_adjust;
-        if t.trade_type == "Custom" && (t.min_entry_price < 0.0 || t.max_entry_price < 0.0) {
+        if TradeType::parse(&t.trade_type) == Some(TradeType::Custom) && (t.min_entry_price < 0.0 || t.max_entry_price < 0.0) {
             if t.min_entry_price <= 0.0 && t.max_entry_price <= 0.0 {
                 self.max_entry_price = num(-t.min_entry_price);
                 self.min_entry_price = num(-t.max_entry_price);
@@ -1036,10 +1036,17 @@ impl TemplateForm {
             return false;
         }
         let short_stop = self.stop_type == "Short";
-        match self.trade_type.as_str() {
-            "ShortPut" | "ShortCall" | "LongPut" | "LongCall" => true,
-            "PutSpread" | "CallSpread" | "IronCondor" | "IronCondor-Full" | "IronFly" | "ShortStrangle" => short_stop,
-            "Custom" => self.custom_legs.iter().filter(|leg| !matches!(leg.action.as_str(), "" | "None")).count() == 1,
+        match TradeType::parse(&self.trade_type) {
+            Some(TradeType::ShortPut | TradeType::ShortCall | TradeType::LongPut | TradeType::LongCall) => true,
+            Some(
+                TradeType::PutSpread
+                | TradeType::CallSpread
+                | TradeType::IronCondor
+                | TradeType::IronCondorFull
+                | TradeType::IronFly
+                | TradeType::ShortStrangle,
+            ) => short_stop,
+            Some(TradeType::Custom) => self.custom_legs.iter().filter(|leg| !matches!(leg.action.as_str(), "" | "None")).count() == 1,
             _ => false,
         }
     }
@@ -1082,7 +1089,14 @@ impl TemplateForm {
         }
         l.set(Part::RelFields, l.shows(Part::RelPanel) && self.rel_flags.rel);
         l.set(Part::RelItmFields, l.shows(Part::RelFields) && self.rel_flags.rel_itm_protection);
-        l.set(Part::Guardrail, l.shows(Part::RelFields) && matches!(t, "IronCondor" | "PutSpread" | "CallSpread" | "ShortPut" | "ShortCall"));
+        l.set(
+            Part::Guardrail,
+            l.shows(Part::RelFields)
+                && matches!(
+                    TradeType::parse(t),
+                    Some(TradeType::IronCondor | TradeType::PutSpread | TradeType::CallSpread | TradeType::ShortPut | TradeType::ShortCall)
+                ),
+        );
         l.set(Part::GuardrailOffsets, l.shows(Part::Guardrail) && self.guardrail);
         l
     }
@@ -1269,7 +1283,7 @@ impl TemplateForm {
                 errors.add(Field::ExtendedHourStop, "Invalid Data", "ES does not support any type of Extended Hour Stops");
             }
         }
-        if self.trade_type == "DoubleCalendar" {
+        if TradeType::parse(&self.trade_type) == Some(TradeType::DoubleCalendar) {
             for (leg, form, label) in [
                 (CalendarLeg::ShortCall, &self.short_call, "Invalid Short Call DTE"),
                 (CalendarLeg::ShortPut, &self.short_put, "Invalid Short Put DTE"),
@@ -1576,7 +1590,7 @@ impl TemplateForm {
 
     /// The ratios of an iron condor (1 to 3 per side); 1 for every other type.
     fn apply_ratios(&self, t: &mut TradeTemplate, errors: &mut Errors) {
-        if matches!(t.trade_type.as_str(), "IronCondor" | "IronCondor-Full") {
+        if matches!(TradeType::parse(&t.trade_type), Some(TradeType::IronCondor | TradeType::IronCondorFull)) {
             for (text, which) in [(&self.short_call_side.ratio, Side::Call), (&self.short_put_side.ratio, Side::Put)] {
                 let ratio = match parse_int(text) {
                     None => 1,
@@ -1604,7 +1618,7 @@ impl TemplateForm {
 
     /// Min/Max entry price (a custom debit swaps and negates them) and the stop/loss ratios.
     fn apply_entry_prices(&self, t: &mut TradeTemplate, errors: &mut Errors) {
-        let custom_debit = t.trade_type == "Custom" && self.min_max_debit == "Debit";
+        let custom_debit = TradeType::parse(&t.trade_type) == Some(TradeType::Custom) && self.min_max_debit == "Debit";
         let entry_min = parse_dec(&self.min_entry_price);
         let entry_max = parse_dec(&self.max_entry_price);
         if !self.min_entry_price.trim().is_empty() && entry_min.is_none() {
@@ -1616,7 +1630,7 @@ impl TemplateForm {
         match entry_min {
             None if custom_debit => t.max_entry_price = 0.0,
             None => t.min_entry_price = 0.0,
-            Some(v) if v < 0.0 && t.trade_type != "Custom" => {
+            Some(v) if v < 0.0 && TradeType::parse(&t.trade_type) != Some(TradeType::Custom) => {
                 errors.add(Field::MinEntryPrice, "Invalid Data", "Minimum Entry Price must be greater than 0");
             }
             Some(v) if custom_debit => t.max_entry_price = -v,
@@ -1625,7 +1639,7 @@ impl TemplateForm {
         match entry_max {
             None if custom_debit => t.min_entry_price = 0.0,
             None => t.max_entry_price = 0.0,
-            Some(v) if v < 0.0 && t.trade_type != "Custom" => {
+            Some(v) if v < 0.0 && TradeType::parse(&t.trade_type) != Some(TradeType::Custom) => {
                 errors.add(Field::MaxEntryPrice, "Invalid Data", "Maximum Entry Price must be greater than 0");
             }
             Some(v) if custom_debit => t.min_entry_price = -v,
@@ -1704,10 +1718,11 @@ impl TemplateForm {
     /// The legs of the trade type: the calendar grid, the custom legs, or one DTE and the short
     /// targets of the other types.
     fn apply_legs(&self, layout: &TemplateLayout, t: &mut TradeTemplate, errors: &mut Errors) {
-        match t.trade_type.as_str() {
-            "DoubleCalendar" | "PutCalendar" | "CallCalendar" => {
-                let has_puts = t.trade_type != "CallCalendar";
-                let has_calls = t.trade_type != "PutCalendar";
+        let kind = t.kind();
+        match kind {
+            Some(TradeType::DoubleCalendar | TradeType::PutCalendar | TradeType::CallCalendar) => {
+                let has_puts = kind != Some(TradeType::CallCalendar);
+                let has_calls = kind != Some(TradeType::PutCalendar);
                 t.leg_dte_a.short_call_dte_adjust = !self.short_call.exact_dte;
                 t.leg_dte_b.short_put_dte_adjust = !self.short_put.exact_dte;
                 t.leg_dte_b.long_call_dte_adjust = !self.long_call.exact_dte;
@@ -1737,7 +1752,7 @@ impl TemplateForm {
                     (t.short_call_target, t.short_call_dte, t.long_call_target, t.long_call_dte) = (0.0, 0, 0.0, 0);
                 }
             }
-            "Custom" => self.apply_custom_legs(t),
+            Some(TradeType::Custom) => self.apply_custom_legs(t),
             _ => {
                 t.leg_dte_a.dte_adjust = !self.entry.exact_dte;
                 // Plausibility: a typed DTE must be a whole number of days, 0 or more.

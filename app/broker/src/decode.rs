@@ -102,20 +102,21 @@ pub fn parse_open_order(fields: &[String], server_version: i32) -> Option<OpenOr
     }
     let text = |offset: usize| -> Option<String> { fields.get(first.checked_add(offset)?).map(|f| f.trim().to_string()) };
     // TWS sends an unset price as an empty field or as the largest double.
-    let price = |offset: usize| -> Option<Option<f64>> {
+    let price = |offset: usize| -> Option<Option<rust_decimal::Decimal>> {
         let value = text(offset)?;
         if value.is_empty() {
-            return Some(None);
-        }
-        let number: f64 = value.parse().ok()?;
-        Some((number.is_finite() && number.abs() < 1.0e300).then_some(number))
-    };
-    let number = |offset: usize| -> Option<f64> {
-        let value = text(offset)?;
-        if value.is_empty() {
-            Some(0.0)
+            Some(None)
         } else {
-            value.parse().ok().filter(|n: &f64| n.is_finite())
+            crate::parse_figure(&value)
+        }
+    };
+    // An empty number is 0.
+    let number = |offset: usize| -> Option<rust_decimal::Decimal> {
+        let value = text(offset)?;
+        if value.is_empty() {
+            Some(rust_decimal::Decimal::ZERO)
+        } else {
+            crate::parse_decimal(&value)
         }
     };
     Some(OpenOrderInfo {
@@ -198,9 +199,8 @@ fn open_order_trail_stop_field(fields: &[String], server_version: i32) -> Option
 /// The trailStopPrice of an `openOrder` (`IBApi.Order.TrailStopPrice`, read by `EOrderDecoder.readTrailParams`): the stop price of a
 /// trailing stop. `None` when TWS sends none (an empty field or its "unset" value, the largest double) or the field cannot be read.
 #[must_use]
-pub fn open_order_trail_stop_price(fields: &[String], server_version: i32) -> Option<f64> {
-    let value = fields.get(open_order_trail_stop_field(fields, server_version)?)?.trim();
-    value.parse::<f64>().ok().filter(|number| number.is_finite() && number.abs() < 1.0e300)
+pub fn open_order_trail_stop_price(fields: &[String], server_version: i32) -> Option<rust_decimal::Decimal> {
+    crate::parse_figure(fields.get(open_order_trail_stop_field(fields, server_version)?)?)?
 }
 
 /// The `clientId` of an `orderStatus` message (`IBApi.EDecoder.OrderStatusEvent`): from server version 131 on, after orderId, status,
@@ -238,7 +238,7 @@ pub fn parse_tick_price(fields: &[String]) -> Option<TwsEvent> {
 #[must_use]
 pub fn parse_commission_report(fields: &[String]) -> Option<TwsEvent> {
     let exec_id = fields.get(2).map(|id| id.trim()).filter(|id| !id.is_empty())?;
-    let commission: f64 = fields.get(3)?.trim().parse().ok().filter(|c: &f64| c.is_finite() && c.abs() < 1.0e300)?;
+    let commission = crate::parse_decimal(fields.get(3)?)?;
     let currency = fields.get(4).map_or_else(String::new, |c| c.trim().to_string());
     Some(TwsEvent::Commission { exec_id: exec_id.to_string(), commission, currency })
 }
@@ -282,14 +282,15 @@ pub fn parse_order_status(fields: &[String], server_version: i32) -> Option<TwsE
     }
     let order_id: i32 = fields.get(idx)?.parse().ok()?;
     idx += 1;
-    let status = fields.get(idx)?.clone();
+    let status = crate::OrderState::parse(fields.get(idx)?);
     idx += 1;
-    let filled: f64 = fields.get(idx)?.parse().ok()?;
+    let filled = crate::parse_decimal(fields.get(idx)?)?;
     idx += 1;
-    let remaining: f64 = fields.get(idx)?.parse().ok()?;
+    let remaining = crate::parse_decimal(fields.get(idx)?)?;
     idx += 1;
-    // `avgFillPrice` (ReadDouble): 0 until something filled; missing only in a truncated message.
-    let avg_fill_price: f64 = fields.get(idx).and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    // `avgFillPrice` (ReadDouble): 0 until something filled; missing only in a truncated message. `None` for a text that is no
+    // usable number: the app then reports the fill price as unusable.
+    let avg_fill_price = fields.get(idx).map_or(Some(rust_decimal::Decimal::ZERO), |text| crate::parse_decimal(text));
     Some(TwsEvent::OrderStatus { order_id, status, filled, remaining, avg_fill_price })
 }
 
@@ -396,21 +397,22 @@ const PORTFOLIO_FULL_VERSION: i32 = 8;
 /// An `updatePortfolio` message (`IBApi.EDecoder.PortfolioValueEvent`): version, conId, the contract (symbol, secType, expiry,
 /// strike, right, multiplier, primary exchange, currency, local symbol, trading class), then position, market price, market
 /// value, average cost, unrealized and realized profit, account. `None` for an older version, which leaves fields out, or for a
-/// field that cannot be read.
+/// field that cannot be read; a figure TWS left unset is `None` in the row.
 #[must_use]
 pub fn parse_portfolio_value(fields: &[String]) -> Option<PortfolioRow> {
     let version: i32 = fields.get(1)?.trim().parse().ok()?;
     if version < PORTFOLIO_FULL_VERSION {
         return None;
     }
-    let number = |index: usize| -> Option<f64> { fields.get(index)?.trim().parse::<f64>().ok().filter(|n| n.is_finite()) };
+    // A figure must be there and be a number; `None` inside for TWS's unset value.
+    let figure = |index: usize| crate::parse_figure(fields.get(index)?);
     Some(PortfolioRow {
         con_id: fields.get(2)?.trim().parse().ok()?,
-        quantity: number(13)?,
-        market_price: number(14)?,
-        market_value: number(15)?,
-        average_cost: number(16)?,
-        unrealized_pnl: number(17)?,
+        quantity: figure(13)??,
+        market_price: figure(14)?,
+        market_value: figure(15)?,
+        average_cost: figure(16)?,
+        unrealized_pnl: figure(17)?,
         account: fields.get(PORTFOLIO_ACCOUNT)?.trim().to_string(),
     })
 }
@@ -423,22 +425,23 @@ pub fn parse_portfolio_value(fields: &[String]) -> Option<PortfolioRow> {
 pub fn parse_position(fields: &[String]) -> Result<Option<Position>, String> {
     let version = fields.get(1).and_then(|v| v.parse::<u32>().ok()).filter(|v| *v >= 1).ok_or_else(|| "Invalid version in TWS position message".to_string())?;
     let quantity_index = if version >= 2 { 14 } else { 13 };
-    let number = |index: usize, name: &str| -> Result<f64, String> {
-        fields
-            .get(index)
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| value.is_finite())
-            .ok_or_else(|| format!("Invalid {name} in TWS position message"))
+    let number = |index: usize, name: &str| -> Result<rust_decimal::Decimal, String> {
+        fields.get(index).and_then(|value| crate::parse_decimal(value)).ok_or_else(|| format!("Invalid {name} in TWS position message"))
     };
     let quantity = number(quantity_index, "quantity")?;
-    let average_cost = if version >= 3 { Some(number(quantity_index + 1, "average cost")?) } else { None };
+    // The average cost (version 3+): `None` when TWS left it unset or does not send it.
+    let average_cost = if version >= 3 {
+        fields.get(quantity_index + 1).and_then(|text| crate::parse_figure(text)).ok_or_else(|| "Invalid average cost in TWS position message".to_string())?
+    } else {
+        None
+    };
     let Some([account, contract_id, symbol, security_type]) = fields.get(2..6) else {
         return Err("Malformed TWS position message".to_string());
     };
     // Then the rest of the contract: expiry, strike, right, multiplier (empty for a stock).
     let text = |index: usize| fields.get(index).map_or_else(String::new, |value| value.trim().to_string());
-    let strike = text(7).parse::<f64>().ok().filter(|value| value.is_finite()).unwrap_or(0.0);
-    let multiplier = text(9).parse::<f64>().ok().filter(|value| value.is_finite() && *value > 0.0);
+    let strike = crate::parse_decimal(&text(7)).unwrap_or_default();
+    let multiplier = crate::parse_decimal(&text(9)).filter(|value| *value > rust_decimal::Decimal::ZERO);
     Ok(Some(Position {
         account: account.clone(),
         contract_id: contract_id.clone(),
@@ -617,8 +620,8 @@ pub fn parse_execution_data(fields: &[String], server_version: i32) -> Result<Ex
         *i += 1;
         Ok(v)
     }
-    fn take_f64(fields: &[String], i: &mut usize) -> Result<f64, String> {
-        take(fields, i)?.parse().map_err(|_| "Malformed TWS execution message: expected a number".to_string())
+    fn take_decimal(fields: &[String], i: &mut usize) -> Result<rust_decimal::Decimal, String> {
+        crate::parse_decimal(take(fields, i)?).ok_or_else(|| "Malformed TWS execution message: expected a number".to_string())
     }
     fn take_i32(fields: &[String], i: &mut usize) -> Result<i32, String> {
         take(fields, i)?.parse().map_err(|_| "Malformed TWS execution message: expected an integer".to_string())
@@ -637,7 +640,7 @@ pub fn parse_execution_data(fields: &[String], server_version: i32) -> Result<Ex
     let symbol = take(fields, &mut i)?.to_string();
     let sec_type = take(fields, &mut i)?.to_string();
     let expiry = take(fields, &mut i)?.to_string();
-    let strike = take_f64(fields, &mut i)?;
+    let strike = take_decimal(fields, &mut i)?;
     let right = take(fields, &mut i)?.to_string();
     if num >= 9 {
         take(fields, &mut i)?; // multiplier
@@ -653,8 +656,8 @@ pub fn parse_execution_data(fields: &[String], server_version: i32) -> Result<Ex
     let account = take(fields, &mut i)?.to_string();
     take(fields, &mut i)?; // execution's own exchange
     let side = take(fields, &mut i)?.to_string();
-    let quantity = take_f64(fields, &mut i)?;
-    let price = take_f64(fields, &mut i)?;
+    let quantity = take_decimal(fields, &mut i)?;
+    let price = take_decimal(fields, &mut i)?;
     if num >= 2 {
         take(fields, &mut i)?; // permId
     }

@@ -1,6 +1,7 @@
 //! The records of the app that its trade logic works with: a trade as it is kept, its exit orders and adjustments, an execution TWS
 //! reported, and a symbol of the market data settings. Plain data with serde; reading and writing them is the job of the app.
 
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 /// One row of Settings > Market Data > "Configure Symbols": an underlying whose options are followed. Which expiries are loaded
@@ -346,6 +347,12 @@ impl StoredTrade {
         crate::trade_summary::TradeStatus::parse(&self.status)
     }
 
+    /// The type of the trade; `None` for a type text that is no known type.
+    #[must_use]
+    pub fn kind(&self) -> Option<crate::trade_type::TradeType> {
+        crate::trade_type::TradeType::parse(&self.trade_type)
+    }
+
     /// The trade is still open (`TradeStatus::Open`).
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -438,20 +445,41 @@ pub struct StoredExecution {
     pub expiry: String,
     /// "P" or "C".
     pub right: String,
-    /// The strike of the option.
-    pub strike: f64,
+    /// The strike of the option; a number in JSON (`decimal_as_number`).
+    #[serde(with = "decimal_as_number")]
+    pub strike: Decimal,
     /// "BOT" or "SLD".
     pub side: String,
-    /// Contracts filled.
-    pub quantity: f64,
-    /// The price per contract of the fill.
-    pub price: f64,
+    /// Contracts filled; a number in JSON.
+    #[serde(with = "decimal_as_number")]
+    pub quantity: Decimal,
+    /// The price per contract of the fill; a number in JSON.
+    #[serde(with = "decimal_as_number")]
+    pub price: Decimal,
+}
+
+/// A number as the JSON number earlier versions wrote (`executions.jsonl`), read the same way as every number of TWS (`pricing::dec`).
+mod decimal_as_number {
+    use rust_decimal::prelude::ToPrimitive;
+    use rust_decimal::Decimal;
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+        match value.to_f64() {
+            Some(number) => serializer.serialize_f64(number),
+            None => Err(serde::ser::Error::custom(format!("{value} is no number"))),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+        let number = f64::deserialize(deserializer)?;
+        crate::pricing::dec(number).ok_or_else(|| D::Error::custom(format!("{number} is no number")))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
 
     fn trade() -> StoredTrade {
         serde_json::from_str(
@@ -494,5 +522,16 @@ mod tests {
         // Its order is gone: no target works.
         t.exit_levels.as_mut().unwrap().order_ids[1] = None;
         assert_eq!(t.target_now(), None);
+    }
+
+    #[test]
+    fn an_execution_keeps_its_quantity_as_a_json_number() {
+        let line = r#"{"exec_id":"e1","time":"","account":"DU1","symbol":"SPX","con_id":1,"order_id":2,"order_ref":"","sec_type":"OPT","expiry":"","right":"P","strike":6650.0,"side":"SLD","quantity":2.0,"price":1.5}"#;
+        let execution: StoredExecution = serde_json::from_str(line).unwrap();
+        assert_eq!(execution.quantity, Decimal::new(2, 0));
+        let written = serde_json::to_value(&execution).unwrap();
+        assert_eq!(written["quantity"], serde_json::json!(2.0), "a number, as earlier versions wrote it");
+        let fractional: StoredExecution = serde_json::from_str(&line.replace("\"quantity\":2.0", "\"quantity\":0.1")).unwrap();
+        assert_eq!(fractional.quantity, Decimal::new(1, 1));
     }
 }

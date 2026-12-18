@@ -1,9 +1,12 @@
 //! Notifications of trade events by email and webhook.
 
+use super::engine::Engine;
 use super::{host_of, send_notification_email, send_notification_webhook, smtp_problem, thread, App, SmtpSettings, TradeMail, TwsEvent};
 use crate::storage::AlertKind;
 
-impl App {
+impl App {}
+
+impl Engine {
     /// Sends a notification email in the background and says in the log what happens: that it is being sent, what
     /// is wrong with the settings (checked first, so nothing hangs), and in the end whether it worked, with the
     /// server's own reason if not. Without a recipient the log says so too: an email that is wanted but not sent
@@ -17,7 +20,7 @@ impl App {
             self.settings.notification_email.clone(),
             self.link.trading_live,
         );
-        let sender = self.tws_sender.clone();
+        let sender = self.event_sender.clone();
         let say = move |text: String| {
             let _ = sender.send(TwsEvent::Log(text));
         };
@@ -89,7 +92,7 @@ impl App {
         }
         if via_webhook && !cfg!(test) && !self.settings.notification_webhook_url.trim().is_empty() {
             let (url, event, message) = (self.settings.notification_webhook_url.clone(), event.to_string(), message.to_string());
-            let sender = self.tws_sender.clone();
+            let sender = self.event_sender.clone();
             thread::spawn(move || {
                 let result = send_notification_webhook(&url, &event, &message);
                 let log = match result {

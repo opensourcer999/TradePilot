@@ -1,5 +1,6 @@
 //! The pages Live Data and Quotes: the index quotes and the quote rows with their toolbar.
 
+use super::engine::Engine;
 use super::{
     card_bg, dec, format_date, format_delta, format_strike, header_text, muted_text, navy_bar, App, ChainSymbol, Color32, Decimal, OptionContract, RichText,
     Session,
@@ -12,7 +13,7 @@ use eframe::egui;
 impl App {
     pub(super) fn live_data_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new(self.tr("Live Data", "Live-Daten")).color(self.heading_color()));
+            ui.heading(RichText::new(self.tr("Live Data", "Live-Daten")).color(self.engine.heading_color()));
             ui.add_space(8.0);
             ui.label(RichText::new(self.tr("(TWS data)", "(TWS-Daten)")).italics().color(muted_text()));
         });
@@ -29,7 +30,7 @@ impl App {
                     ui.label(RichText::new(h).strong().color(Color32::WHITE));
                 }
                 ui.end_row();
-                for quote in &self.quotes {
+                for quote in &self.engine.quotes {
                     plastic.row(ui, false);
                     ui.strong(&quote.label);
                     // Never the close of a daily bar: that is yesterday's price (`reference_close`, the "Last Close" column
@@ -70,14 +71,14 @@ impl App {
         ui.add_space(18.0);
         ui.strong(self.tr("Live Positions (from TWS)", "Live-Positionen (von der TWS)"));
         ui.add_space(6.0);
-        if self.session.server_version.is_none() {
+        if self.engine.session.server_version.is_none() {
             ui.colored_label(
                 muted_text(),
                 self.tr("Connect to TWS to retrieve real open positions.", "Mit der TWS verbinden, um echte offene Positionen abzurufen."),
             );
-        } else if self.positions.is_empty() && !self.loaded.positions_loaded {
+        } else if self.engine.positions.is_empty() && !self.engine.loaded.positions_loaded {
             ui.colored_label(muted_text(), self.tr("Waiting for positions from TWS...", "Warte auf Positionen von der TWS..."));
-        } else if self.positions.is_empty() {
+        } else if self.engine.positions.is_empty() {
             ui.colored_label(muted_text(), self.tr("TWS reports no open positions.", "Die TWS meldet keine offenen Positionen."));
         } else {
             self.live_positions_table(ui);
@@ -90,7 +91,7 @@ impl App {
     fn unmanaged_positions_table(&mut self, ui: &mut egui::Ui) {
         ui.strong(self.tr("Positions Without a Trade", "Positionen ohne Trade"));
         ui.add_space(6.0);
-        let Some(found) = crate::unmanaged::unmanaged_positions(&self.positions, &self.trades_stored) else {
+        let Some(found) = crate::unmanaged::unmanaged_positions(&self.engine.positions, &self.engine.trades_stored) else {
             ui.colored_label(
                 ORANGE_WARN,
                 self.tr(
@@ -116,10 +117,10 @@ impl App {
         ];
         let weights = [1.3, 0.9, 1.6, 0.6, 0.8, 0.9, 1.1];
         let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (title, weight))| TableColumn::new(*title, weight, i >= 3)).collect();
-        let today = self.clock.new_york_today();
+        let today = self.engine.clock.new_york_today();
         let shown: Vec<(&crate::unmanaged::UnmanagedPosition, &broker::Position)> =
-            found.iter().filter_map(|u| self.positions.get(u.position).map(|p| (u, p))).collect();
-        let row_keys: Vec<Option<super::import::PositionKey>> = shown.iter().map(|(u, _)| self.position_key(u.position)).collect();
+            found.iter().filter_map(|u| self.engine.positions.get(u.position).map(|p| (u, p))).collect();
+        let row_keys: Vec<Option<super::import::PositionKey>> = shown.iter().map(|(u, _)| self.engine.position_key(u.position)).collect();
         let ticked: Vec<usize> =
             row_keys.iter().enumerate().filter(|(_, key)| key.as_ref().is_some_and(|k| self.import.selection.contains(k))).map(|(i, _)| i).collect();
         let rows: Vec<Vec<TableCell>> = shown
@@ -164,89 +165,6 @@ impl App {
         );
     }
 
-    /// Asks TWS once per session for the portfolio values of the account (`reqAccountUpdates`): of the account the positions are on,
-    /// else the first account TWS manages. TWS then values every position itself, stocks and bills included.
-    pub(super) fn subscribe_portfolio(&mut self) {
-        if self.portfolio_account.is_some() {
-            return;
-        }
-        let account = self.positions.first().map(|p| p.account.clone()).or_else(|| self.session.managed_accounts.first().cloned());
-        let (Some(account), Some(sender)) = (account.filter(|a| !a.trim().is_empty()), self.tws_cmd_sender.as_ref()) else { return };
-        if sender.send(TwsCommand::SubscribePortfolio { account: account.clone() }).is_ok() {
-            self.debug(&format!("Asked TWS for the portfolio values of {}", mask_account(&account)));
-            self.portfolio_account = Some(account);
-        }
-    }
-
-    /// One position as TWS values it: it replaces what was known of it; a position that is closed (quantity 0) is dropped. A row that
-    /// does not match the position TWS reported for the same contract (quantity or average cost) is reported once: its values are
-    /// then not used (see `portfolio_row_of`), as the fields of the message may not be where the app reads them.
-    pub(super) fn on_portfolio(&mut self, row: broker::PortfolioRow) {
-        let position = self.positions.iter().find(|p| p.account == row.account && p.contract_id.trim().parse::<i32>().ok() == Some(row.con_id));
-        if let Some(position) = position.filter(|p| !portfolio_matches(p, &row)) {
-            let key = format!("portfolio {}", row.con_id);
-            if self.watch.mismatch_reported.insert(key) {
-                self.log(&format!(
-                    "WARNING: TWS portfolio value of contract {} does not match its position (quantity {} vs {}, average cost {} vs {}) - values ignored",
-                    row.con_id,
-                    row.quantity,
-                    position.quantity,
-                    row.average_cost,
-                    position.average_cost.map_or_else(|| "-".to_string(), |c| c.to_string())
-                ));
-            }
-        }
-        self.portfolio.retain(|known| known.account != row.account || known.con_id != row.con_id);
-        if row.quantity != 0.0 {
-            self.portfolio.push(row);
-        }
-    }
-
-    /// The portfolio row TWS gave for `position`, only when it matches the position (`portfolio_matches`).
-    fn portfolio_row_of(&self, position: &broker::Position) -> Option<&broker::PortfolioRow> {
-        let con_id: i32 = position.contract_id.trim().parse().ok()?;
-        self.portfolio.iter().find(|row| row.con_id == con_id && row.account == position.account).filter(|row| portfolio_matches(position, row))
-    }
-
-    /// The legs of `trade` valued at the price TWS gives each in its portfolio (`updatePortfolio`, sent about every three minutes):
-    /// bid and ask both that price. Only for showing a trade whose options get no live quotes (no market data subscription);
-    /// `None` unless every held leg has a portfolio row that matches its position.
-    pub(super) fn portfolio_legs(&self, trade: &crate::storage::StoredTrade) -> Option<crate::trade_live::TradeLegs> {
-        let leg = |stored: Option<&crate::storage::StoredLeg>| -> Option<Option<crate::trade_live::LiveLeg>> {
-            let Some(stored) = stored else { return Some(None) };
-            let strike: Decimal = stored.strike.parse().ok()?;
-            let position = self.positions.iter().find(|p| p.account == trade.account && p.contract_id.trim().parse::<i32>().ok() == Some(stored.con_id))?;
-            let price = dec(self.portfolio_row_of(position)?.market_price).filter(|price| *price >= Decimal::ZERO)?;
-            Some(Some(crate::trade_live::LiveLeg { strike, quote: Some(crate::trade_live::LegQuote { bid: price, ask: Some(price), delta: None }) }))
-        };
-        let legs = crate::trade_live::TradeLegs {
-            short_put: leg(trade.short_put.as_ref())?,
-            long_put: leg(trade.long_put.as_ref())?,
-            short_call: leg(trade.short_call.as_ref())?,
-            long_call: leg(trade.long_call.as_ref())?,
-            put_ratio: trade.put_ratio.max(1),
-            call_ratio: trade.call_ratio.max(1),
-        };
-        let any = legs.short_put.is_some() || legs.long_put.is_some() || legs.short_call.is_some() || legs.long_call.is_some();
-        any.then_some(legs)
-    }
-
-    /// The price, market value and profit of a position: as TWS values it when it has (the portfolio), else worked out from the quote
-    /// of its option while the app has one; `None` for the parts nothing is known of.
-    pub(super) fn position_figures(&self, position: &broker::Position) -> (Option<f64>, Option<crate::position_value::PositionValue>) {
-        let con_id: Option<i32> = position.contract_id.trim().parse().ok();
-        if let Some(row) = self.portfolio_row_of(position) {
-            let value = crate::position_value::tws_position_value(position.quantity, row.average_cost, row.market_value, row.unrealized_pnl);
-            return (Some(row.market_price), value);
-        }
-        let price =
-            con_id.and_then(|con_id| self.chains.contracts.iter().find(|c| c.con_id == con_id)).and_then(|contract| match (contract.bid, contract.ask) {
-                (Some(bid), Some(ask)) if bid >= 0.0 && ask > 0.0 => Some(f64::midpoint(bid, ask)),
-                _ => None,
-            });
-        (price, crate::position_value::position_value(position.quantity, position.average_cost, position.multiplier, price))
-    }
-
     /// The positions TWS reports with their value at the market and their profit; the columns can be moved by drag and drop and keep
     /// their order.
     fn live_positions_table(&self, ui: &mut egui::Ui) {
@@ -265,12 +183,13 @@ impl App {
         ];
         let weights = [1.3, 0.9, 1.6, 0.6, 0.8, 1.1, 0.8, 1.1, 1.0, 0.8];
         let columns: Vec<TableColumn> = titles.iter().zip(weights).enumerate().map(|(i, (title, weight))| TableColumn::new(*title, weight, i >= 4)).collect();
-        let money = |value: rust_decimal::Decimal| format!("{:.2}", value.round_dp(2));
+        let money = super::two_decimals;
         let rows: Vec<Vec<TableCell>> = self
+            .engine
             .positions
             .iter()
             .map(|p| {
-                let (price, value) = self.position_figures(p);
+                let (price, value) = self.engine.position_figures(p);
                 let color = value.map(|v| if v.profit < rust_decimal::Decimal::ZERO { RED } else { GREEN_TXT });
                 vec![
                     TableCell::new(&p.account),
@@ -279,7 +198,7 @@ impl App {
                     TableCell::new(&p.security_type),
                     TableCell::new(format!("{}", p.quantity)),
                     TableCell::new(p.average_cost.map_or_else(|| "-".to_string(), |cost| format!("{cost:.2}"))),
-                    TableCell::new(price.map_or_else(|| "-".to_string(), |price| format!("{price:.2}"))),
+                    TableCell::new(price.map_or_else(|| "-".to_string(), super::two_decimals)),
                     TableCell::new(value.map_or_else(|| "-".to_string(), |v| money(v.market_value))),
                     TableCell { text: value.map_or_else(|| "-".to_string(), |v| money(v.profit)), color, strong: true, ..TableCell::default() },
                     TableCell {
@@ -301,38 +220,13 @@ impl App {
         );
     }
 
-    /// VIX9D divided by VIX, the same value the conditions use (`VIX9D/VIX`); `None` until both are quoted.
-    pub(super) fn vix9d_over_vix(&self) -> Option<rust_decimal::Decimal> {
-        self.condition_snapshot().value_with(crate::condition::Input::Vix9dOverVix, 1)
-    }
-
-    /// The ratio of VIX9D's last close to VIX's, with the date (`yyyyMMdd`) both share: the daily bar before today
-    /// (`QuoteRow::history`, never today's still-forming one - the same fallback the Live Data table's "Last Close" column
-    /// uses). `None` unless both give a close dated before today and on the same day.
-    pub(super) fn vix9d_over_vix_close(&self) -> Option<(Decimal, String)> {
-        let today = self.clock.new_york_today();
-        let close_of = |label: &str| -> Option<(Decimal, String)> {
-            let (close, date) = self.quotes.iter().find(|q| q.label == label)?.history.clone()?;
-            if date >= today {
-                return None;
-            }
-            Some((dec(close)?, date))
-        };
-        let (vix9d, date) = close_of("VIX9D")?;
-        let (vix, vix_date) = close_of("VIX")?;
-        if date != vix_date || vix.is_zero() {
-            return None;
-        }
-        Some((vix9d.checked_div(vix)?, date))
-    }
-
     /// The line under the index quotes with the ratio of VIX9D to VIX and what it says: below 0.95 the usual shape (the next
     /// nine days expected calmer than the next thirty), 0.95 to 1 close to flat, above 1 the curve is inverted (short-term
     /// stress). Live quotes are used while the market has them; without any, the last close of both stands in instead, marked
     /// as such.
     fn vix_term_ratio_line(&self, ui: &mut egui::Ui) {
-        let live = self.vix9d_over_vix();
-        let close = (live.is_none()).then(|| self.vix9d_over_vix_close()).flatten();
+        let live = self.engine.vix9d_over_vix();
+        let close = (live.is_none()).then(|| self.engine.vix9d_over_vix_close()).flatten();
         let close_date = close.as_ref().map(|(_, date)| format_date(date));
         let ratio = live.or(close.map(|(ratio, _)| ratio));
         let (value, note, color) = match ratio {
@@ -364,7 +258,7 @@ impl App {
                 } else {
                     state.0.to_string()
                 };
-                (format!("{:.2}", r.round_dp(2)), note, state.1)
+                (super::two_decimals(r), note, state.1)
             }
             None => (
                 "-".to_string(),
@@ -388,7 +282,7 @@ impl App {
         let empty_text = self.quotes_empty_text(&shown);
         let shown = shown.unwrap_or_default();
         self.quotes_view.shown_before = (self.quotes_view.symbol.clone(), self.quotes_view.expiry.clone(), shown.clone());
-        let positions: Vec<(String, f64)> = self.positions.iter().map(|p| (p.contract_id.trim().to_string(), p.quantity)).collect();
+        let positions: Vec<(String, Decimal)> = self.engine.positions.iter().map(|p| (p.contract_id.trim().to_string(), p.quantity)).collect();
         let mut puts: Vec<&OptionContract> = Vec::new();
         let mut calls: Vec<&OptionContract> = Vec::new();
         for contract in self.quotes_contracts().filter(|c| shown.iter().any(|s| (s - c.strike).abs() < 1e-6)) {
@@ -401,7 +295,7 @@ impl App {
         // Both sides by strike ascending, the lowest at the top, so a put stands in the same line as the call of its strike.
         puts.sort_by(|a, b| a.strike.total_cmp(&b.strike));
         calls.sort_by(|a, b| a.strike.total_cmp(&b.strike));
-        let price = self.chains.price(&self.quotes_view.symbol);
+        let price = self.engine.chains.price(&self.quotes_view.symbol);
         ui.columns(2, |columns| {
             for (col, (title, rows)) in columns.iter_mut().zip([("Calls", &calls), ("Puts", &puts)]) {
                 navy_bar(col, title);
@@ -449,26 +343,26 @@ impl App {
 
     /// What the Quotes page says when it has no rows to show.
     pub(super) fn quotes_empty_text(&self, shown: &Result<Vec<f64>, Missing>) -> String {
-        let de = self.german();
+        let de = self.engine.german();
         let symbol = &self.quotes_view.symbol;
-        if self.tws_cmd_sender.is_none() {
+        if self.engine.tws_cmd_sender.is_none() {
             return self.tr("Not connected to TWS.", "Nicht mit der TWS verbunden.").to_string();
         }
         if self.quotes_contracts().next().is_none() {
             let (symbol, expiry) = (&self.quotes_view.symbol, &self.quotes_view.expiry);
-            let asked = self.chains.quotes_lookups.iter().any(|(s, e)| s == symbol && e == expiry);
-            let pending = self.chains.pending_lookups.iter().any(|(_, s, e)| s == symbol && e == expiry);
+            let asked = self.engine.chains.quotes_lookups.iter().any(|(s, e)| s == symbol && e == expiry);
+            let pending = self.engine.chains.pending_lookups.iter().any(|(_, s, e)| s == symbol && e == expiry);
             if asked && !pending {
                 return self.tr("TWS sent no options for this expiry.", "Die TWS hat für diesen Verfallstermin keine Optionen geliefert.").to_string();
             }
-            return if self.market_session() != Session::Open && self.chains.contracts.is_empty() {
+            return if self.engine.market_session() != Session::Open && self.engine.chains.contracts.is_empty() {
                 self.tr("The US market is closed: no live option quotes.", "Die US-Börse ist geschlossen: keine Live-Optionskurse.").to_string()
             } else {
                 self.tr("Waiting for the option chain from TWS...", "Warte auf die Optionskette der TWS...").to_string()
             };
         }
         match shown {
-            Err(Missing::Price) if self.chains.underlying_refused(symbol) => {
+            Err(Missing::Price) if self.engine.chains.underlying_refused(symbol) => {
                 if de {
                     format!("Die TWS liefert keinen Kurs für {symbol}: Für diesen Index fehlt das Marktdaten-Abo (TWS 10168). Ohne Kurs lassen sich die Strikes nicht um den Kurs anordnen.")
                 } else {
@@ -496,17 +390,17 @@ impl App {
     /// the list, or kept from the symbol shown before). Once per session: TWS may have no options for it.
     pub(super) fn load_quotes_chain(&mut self) {
         let key = (self.quotes_view.symbol.clone(), self.quotes_view.expiry.clone());
-        if key.0.is_empty() || key.1.is_empty() || self.tws_cmd_sender.is_none() || self.chains.quotes_lookups.contains(&key) {
+        if key.0.is_empty() || key.1.is_empty() || self.engine.tws_cmd_sender.is_none() || self.engine.chains.quotes_lookups.contains(&key) {
             return;
         }
-        self.chains.quotes_lookups.push(key.clone());
-        self.request_chain_lookup(&key.0, &key.1);
+        self.engine.chains.quotes_lookups.push(key.clone());
+        self.engine.request_chain_lookup(&key.0, &key.1);
     }
 
     /// The loaded options of the symbol and expiry the Quotes page shows.
     fn quotes_contracts(&self) -> impl Iterator<Item = &OptionContract> {
         let (symbol, expiry) = (&self.quotes_view.symbol, &self.quotes_view.expiry);
-        self.chains.contracts.iter().filter(move |c| c.symbol == *symbol && c.expiry == *expiry)
+        self.engine.chains.contracts.iter().filter(move |c| c.symbol == *symbol && c.expiry == *expiry)
     }
 
     /// Every strike of the expiry shown, ascending, each once.
@@ -519,10 +413,10 @@ impl App {
 
     /// The strikes the Quotes page shows under its strike filter.
     pub(super) fn quotes_shown(&self) -> Result<Vec<f64>, Missing> {
-        let price = self.chains.price(&self.quotes_view.symbol);
+        let price = self.engine.chains.price(&self.quotes_view.symbol);
         let one_std_dev = price.and_then(|price| {
             let vols: Vec<(f64, f64)> = self.quotes_contracts().filter_map(|c| Some((c.strike, c.implied_vol?))).collect();
-            strike_filter::one_std_dev(price, strike_filter::at_the_money_vol(&vols, price)?, &self.quotes_view.expiry, self.clock.new_york())
+            strike_filter::one_std_dev(price, strike_filter::at_the_money_vol(&vols, price)?, &self.quotes_view.expiry, self.engine.clock.new_york())
         });
         strike_filter::shown_strikes(&self.quotes_view.filter(), &self.quotes_strikes(), price, one_std_dev, self.quotes_view.shown_before())
     }
@@ -533,7 +427,7 @@ impl App {
         let strikes = match self.quotes_shown() {
             Ok(strikes) => strikes,
             Err(Missing::ImpliedVol) => {
-                let price = self.chains.price(&self.quotes_view.symbol);
+                let price = self.engine.chains.price(&self.quotes_view.symbol);
                 strike_filter::shown_strikes(&StrikeFilter::Nearest(2), &self.quotes_strikes(), price, None, &[]).unwrap_or_default()
             }
             Err(Missing::Price) => Vec::new(),
@@ -544,9 +438,9 @@ impl App {
     /// The expiries the Quotes page offers for its symbol: those TWS lists from today on and those loaded, ascending.
     fn quotes_expiries(&self) -> Vec<String> {
         let symbol = &self.quotes_view.symbol;
-        let today = self.clock.new_york_today();
-        let mut expiries = self.chains.expiries(symbol);
-        if let Some(lookup) = self.chains.expiry_lookups.iter().find(|l| l.symbol == *symbol) {
+        let today = self.engine.clock.new_york_today();
+        let mut expiries = self.engine.chains.expiries(symbol);
+        if let Some(lookup) = self.engine.chains.expiry_lookups.iter().find(|l| l.symbol == *symbol) {
             expiries.extend(lookup.expirations.iter().filter(|e| **e >= today).cloned());
         }
         expiries.sort();
@@ -556,7 +450,7 @@ impl App {
 
     /// How the toolbar names the strike filter of the symbol shown.
     fn strike_filter_text(&self) -> String {
-        let de = self.german();
+        let de = self.engine.german();
         let what = match self.quotes_view.filter() {
             StrikeFilter::Nearest(count) => count.to_string(),
             StrikeFilter::StdDevs(devs) => {
@@ -583,7 +477,7 @@ impl App {
         let mut close = false;
         let title = format!("{} {}", self.tr("Strike filter", "Basispreise filtern"), self.quotes_view.symbol);
         let (custom_count, custom_devs) = (&mut self.quotes_view.custom_count, &mut self.quotes_view.custom_devs);
-        let de = self.settings.lang == super::Lang::De;
+        let de = self.engine.settings.lang == super::Lang::De;
         let text = |en: &'static str, german: &'static str| if de { german } else { en };
         egui::Window::new(title).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
@@ -653,27 +547,27 @@ impl App {
         self.quotes_view.filter_open = open && !close;
         if filter != before {
             self.quotes_view.set_filter(filter);
-            self.manage_chain_subscriptions(self.clock.instant(), true);
+            self.manage_chain_subscriptions(self.engine.clock.instant(), true);
         }
     }
 
     /// The toolbar of the Quotes page: title, symbol, expiry, the strike filter and the buttons.
     fn quotes_toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading(RichText::new(self.tr("Quotes", "Kurse")).color(self.heading_color()));
+            ui.heading(RichText::new(self.tr("Quotes", "Kurse")).color(self.engine.heading_color()));
             ui.add_space(8.0);
             ui.label(RichText::new(self.tr("(Broker data)", "(Broker-Daten)")).italics().color(muted_text()));
             ui.add_space(12.0);
-            let connected = self.tws_cmd_sender.is_some();
+            let connected = self.engine.tws_cmd_sender.is_some();
             if ui.add_enabled(connected, crate::widgets::MetalButton::new(self.tr("Refresh Quote Subscriptions", "Kurs-Abonnements aktualisieren"))).clicked() {
                 self.refresh_chain_subscriptions();
             }
             // The symbol list: SPX and the configured ones - shown even before TWS
             // has answered.
-            let symbols: Vec<String> = if self.chains.symbols.is_empty() {
-                ChainSymbol::from_settings(&self.settings.symbol_configs).into_iter().map(|s| s.symbol).collect()
+            let symbols: Vec<String> = if self.engine.chains.symbols.is_empty() {
+                ChainSymbol::from_settings(&self.engine.settings.symbol_configs).into_iter().map(|s| s.symbol).collect()
             } else {
-                self.chains.symbols.iter().map(|s| s.symbol.clone()).collect()
+                self.engine.chains.symbols.iter().map(|s| s.symbol.clone()).collect()
             };
             if !symbols.contains(&self.quotes_view.symbol) {
                 self.quotes_view.symbol = symbols.first().cloned().unwrap_or_default();
@@ -708,10 +602,10 @@ impl App {
             if ui.add(crate::widgets::MetalButton::new(self.strike_filter_text())).clicked() {
                 self.quotes_view.filter_open = !self.quotes_view.filter_open;
             }
-            if let Some(price) = self.chains.price(&self.quotes_view.symbol) {
+            if let Some(price) = self.engine.chains.price(&self.quotes_view.symbol) {
                 ui.label(RichText::new(format!("{} {price:.2}", self.quotes_view.symbol)).strong());
             }
-            ui.label(format!("{} {}", self.chains.subscribed_count(), self.tr("data lines subscribed", "Datenzeilen abonniert")));
+            ui.label(format!("{} {}", self.engine.chains.subscribed_count(), self.tr("data lines subscribed", "Datenzeilen abonniert")));
         });
     }
 }
@@ -719,7 +613,7 @@ impl App {
 /// The contract of a position as the position tables show it: "20261218 6650 P" for an option, empty otherwise.
 fn contract_text(position: &broker::Position) -> String {
     if position.security_type == "OPT" {
-        format!("{} {} {}", position.expiry, format_strike(position.strike), position.right)
+        format!("{} {} {}", position.expiry, position.strike.normalize(), position.right)
     } else {
         String::new()
     }
@@ -728,39 +622,158 @@ fn contract_text(position: &broker::Position) -> String {
 /// Whether a portfolio row of TWS agrees with the position TWS reported for the same contract: the same quantity and, when both
 /// carry one, the same average cost. Both come from TWS, so a difference means the app did not read the message where its values are.
 fn portfolio_matches(position: &broker::Position, row: &broker::PortfolioRow) -> bool {
-    let same_quantity = (position.quantity - row.quantity).abs() < 1e-9;
-    let same_cost = position.average_cost.is_none_or(|cost| (cost - row.average_cost).abs() < 0.01);
+    let same_quantity = position.quantity == row.quantity;
+    let same_cost = position.average_cost.is_none_or(|cost| row.average_cost.is_some_and(|row_cost| (cost - row_cost).abs() < Decimal::new(1, 2)));
     same_quantity && same_cost
+}
+
+impl Engine {
+    /// Asks TWS once per session for the portfolio values of the account (`reqAccountUpdates`): of the account the positions are on,
+    /// else the first account TWS manages. TWS then values every position itself, stocks and bills included.
+    pub(super) fn subscribe_portfolio(&mut self) {
+        if self.portfolio_account.is_some() {
+            return;
+        }
+        let account = self.positions.first().map(|p| p.account.clone()).or_else(|| self.session.managed_accounts.first().cloned());
+        let (Some(account), Some(sender)) = (account.filter(|a| !a.trim().is_empty()), self.tws_cmd_sender.as_ref()) else { return };
+        if sender.send(TwsCommand::SubscribePortfolio { account: account.clone() }).is_ok() {
+            self.debug(&format!("Asked TWS for the portfolio values of {}", mask_account(&account)));
+            self.portfolio_account = Some(account);
+        }
+    }
+
+    /// One position as TWS values it: it replaces what was known of it; a position that is closed (quantity 0) is dropped. A row that
+    /// does not match the position TWS reported for the same contract (quantity or average cost) is reported once: its values are
+    /// then not used (see `portfolio_row_of`), as the fields of the message may not be where the app reads them.
+    pub(super) fn on_portfolio(&mut self, row: broker::PortfolioRow) {
+        let position = self.position_of(&row.account, row.con_id).filter(|p| !portfolio_matches(p, &row)).cloned();
+        if let Some(position) = position {
+            let key = format!("portfolio {}", row.con_id);
+            if self.watch.mismatch_reported.insert(key) {
+                self.log(&format!(
+                    "WARNING: TWS portfolio value of contract {} does not match its position (quantity {} vs {}, average cost {} vs {}) - values ignored",
+                    row.con_id,
+                    row.quantity,
+                    position.quantity,
+                    super::figure_text(row.average_cost),
+                    super::figure_text(position.average_cost)
+                ));
+            }
+        }
+        self.portfolio.retain(|known| known.account != row.account || known.con_id != row.con_id);
+        if !row.quantity.is_zero() {
+            self.portfolio.push(row);
+        }
+    }
+
+    /// The portfolio row TWS gave for `position`, only when it matches the position (`portfolio_matches`).
+    fn portfolio_row_of(&self, position: &broker::Position) -> Option<&broker::PortfolioRow> {
+        let con_id = position.con_id()?;
+        self.portfolio.iter().find(|row| row.con_id == con_id && row.account == position.account).filter(|row| portfolio_matches(position, row))
+    }
+
+    /// The legs of `trade` valued at the price TWS gives each in its portfolio (`updatePortfolio`, sent about every three minutes):
+    /// bid and ask both that price. Only for showing a trade whose options get no live quotes (no market data subscription);
+    /// `None` unless every held leg has a portfolio row that matches its position.
+    pub(super) fn portfolio_legs(&self, trade: &crate::storage::StoredTrade) -> Option<crate::trade_live::TradeLegs> {
+        let leg = |stored: Option<&crate::storage::StoredLeg>| -> Option<Option<crate::trade_live::LiveLeg>> {
+            let Some(stored) = stored else { return Some(None) };
+            let strike: Decimal = stored.strike.parse().ok()?;
+            let position = self.position_of(&trade.account, stored.con_id)?;
+            let price = self.portfolio_row_of(position)?.market_price.filter(|price| *price >= Decimal::ZERO)?;
+            Some(Some(crate::trade_live::LiveLeg { strike, quote: Some(crate::trade_live::LegQuote { bid: price, ask: Some(price), delta: None }) }))
+        };
+        let legs = crate::trade_live::TradeLegs {
+            short_put: leg(trade.short_put.as_ref())?,
+            long_put: leg(trade.long_put.as_ref())?,
+            short_call: leg(trade.short_call.as_ref())?,
+            long_call: leg(trade.long_call.as_ref())?,
+            put_ratio: trade.put_ratio.max(1),
+            call_ratio: trade.call_ratio.max(1),
+        };
+        let any = legs.short_put.is_some() || legs.long_put.is_some() || legs.short_call.is_some() || legs.long_call.is_some();
+        any.then_some(legs)
+    }
+
+    /// The price, market value and profit of a position: as TWS values it when it has (the portfolio), else worked out from the quote
+    /// of its option while the app has one; `None` for the parts nothing is known of.
+    pub(super) fn position_figures(&self, position: &broker::Position) -> (Option<Decimal>, Option<crate::position_value::PositionValue>) {
+        let con_id = position.con_id();
+        if let Some(row) = self.portfolio_row_of(position) {
+            let value = crate::position_value::tws_position_value(position.quantity, row.average_cost, row.market_value, row.unrealized_pnl);
+            return (row.market_price, value);
+        }
+        let price =
+            con_id.and_then(|con_id| self.chains.contracts.iter().find(|c| c.con_id == con_id)).and_then(|contract| match (contract.bid, contract.ask) {
+                (Some(bid), Some(ask)) if bid >= 0.0 && ask > 0.0 => dec(f64::midpoint(bid, ask)),
+                _ => None,
+            });
+        (price, crate::position_value::position_value(position.quantity, position.average_cost, position.multiplier, price))
+    }
+
+    /// VIX9D divided by VIX, the same value the conditions use (`VIX9D/VIX`); `None` until both are quoted.
+    pub(super) fn vix9d_over_vix(&self) -> Option<rust_decimal::Decimal> {
+        self.condition_snapshot().value_with(crate::condition::Input::Vix9dOverVix, 1)
+    }
+
+    /// The ratio of VIX9D's last close to VIX's, with the date (`yyyyMMdd`) both share: the daily bar before today
+    /// (`QuoteRow::history`, never today's still-forming one - the same fallback the Live Data table's "Last Close" column
+    /// uses). `None` unless both give a close dated before today and on the same day.
+    pub(super) fn vix9d_over_vix_close(&self) -> Option<(Decimal, String)> {
+        let today = self.clock.new_york_today();
+        let close_of = |label: &str| -> Option<(Decimal, String)> {
+            let (close, date) = self.quotes.iter().find(|q| q.label == label)?.history.clone()?;
+            if date >= today {
+                return None;
+            }
+            Some((dec(close)?, date))
+        };
+        let (vix9d, date) = close_of("VIX9D")?;
+        let (vix, vix_date) = close_of("VIX")?;
+        if date != vix_date || vix.is_zero() {
+            return None;
+        }
+        Some((vix9d.checked_div(vix)?, date))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::portfolio_matches;
+    use crate::test_support::d;
 
-    fn position(quantity: f64, average_cost: Option<f64>) -> broker::Position {
+    fn position(quantity: i64, average_cost: Option<f64>) -> broker::Position {
         broker::Position {
             account: "U1".into(),
             contract_id: "11".into(),
             symbol: "MU".into(),
             security_type: "STK".into(),
             expiry: String::new(),
-            strike: 0.0,
+            strike: d("0.0"),
             right: String::new(),
             multiplier: None,
-            quantity,
-            average_cost,
+            quantity: quantity.into(),
+            average_cost: average_cost.and_then(crate::pricing::dec),
         }
     }
 
-    fn row(quantity: f64, average_cost: f64) -> broker::PortfolioRow {
-        broker::PortfolioRow { account: "U1".into(), con_id: 11, quantity, market_price: 900.0, market_value: 1800.0, average_cost, unrealized_pnl: 91.28 }
+    fn row(quantity: i64, average_cost: f64) -> broker::PortfolioRow {
+        broker::PortfolioRow {
+            account: "U1".into(),
+            con_id: 11,
+            quantity: quantity.into(),
+            market_price: Some(d("900.0")),
+            market_value: Some(d("1800.0")),
+            average_cost: crate::pricing::dec(average_cost),
+            unrealized_pnl: Some(d("91.28")),
+        }
     }
 
     #[test]
     fn a_portfolio_row_is_used_only_when_it_agrees_with_the_position_of_the_same_contract() {
-        assert!(portfolio_matches(&position(2.0, Some(854.36)), &row(2.0, 854.36)));
-        assert!(portfolio_matches(&position(2.0, None), &row(2.0, 854.36)), "a position without a cost: only the quantity counts");
-        assert!(!portfolio_matches(&position(2.0, Some(854.36)), &row(3.0, 854.36)), "another quantity");
-        assert!(!portfolio_matches(&position(2.0, Some(854.36)), &row(2.0, 900.0)), "another cost: the fields were not read where they are");
+        assert!(portfolio_matches(&position(2, Some(854.36)), &row(2, 854.36)));
+        assert!(portfolio_matches(&position(2, None), &row(2, 854.36)), "a position without a cost: only the quantity counts");
+        assert!(!portfolio_matches(&position(2, Some(854.36)), &row(3, 854.36)), "another quantity");
+        assert!(!portfolio_matches(&position(2, Some(854.36)), &row(2, 900.0)), "another cost: the fields were not read where they are");
     }
 }

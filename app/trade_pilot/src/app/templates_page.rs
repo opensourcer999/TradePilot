@@ -1,5 +1,6 @@
 //! The Trade Templates page: the list, its toolbar, the import of .tpt files and the editor of one template.
 
+use super::engine::Engine;
 use super::{
     build_export, card_bg, default_export_file_name, exports_dir, form_text, header_text, import_candidates, import_templates, muted_text, navy_bar,
     read_export, template_editor, upsert_template, visible_templates, white_card, write_export_to, App, Page, Part, RichText, StoredTrade,
@@ -9,15 +10,8 @@ use crate::widgets::PlasticRows;
 use eframe::egui;
 
 impl App {
-    /// A blank template form with the defaults of the settings: the Leftover Long Behavior the person chose under Settings > Trading Features.
-    fn blank_template_form(&self) -> TemplateForm {
-        let mut form = TemplateForm::new_template();
-        form.excess_long_behavior = if self.settings.long_strike_reuse == "Sell" { -1 } else { 0 };
-        form
-    }
-
     pub fn open_new_template(&mut self, trade_type: &str) {
-        let mut form = self.blank_template_form();
+        let mut form = self.engine.blank_template_form();
         form.trade_type = trade_type.to_string();
         form.on_trade_type_changed();
         self.editing_template = Some(form);
@@ -30,7 +24,7 @@ impl App {
         match form.save() {
             Ok(template) => {
                 let name = template.name.clone();
-                upsert_template(&mut self.templates, template);
+                upsert_template(&mut self.engine.templates, template);
                 self.template.error.clear();
                 self.save_templates();
                 self.log(&format!("Trade template saved: {name}"));
@@ -58,34 +52,14 @@ impl App {
         }
     }
 
-    /// The template with the id `id`, also a deleted one (a trade or a schedule may still refer to it).
-    pub(super) fn template(&self, id: i32) -> Option<&TradeTemplate> {
-        self.templates.iter().find(|t| t.id == id)
-    }
-
-    /// The template with the id `id` that is not deleted.
-    pub(super) fn live_template(&self, id: i32) -> Option<&TradeTemplate> {
-        self.template(id).filter(|t| !t.list_flags.is_deleted)
-    }
-
-    /// The template a trade was entered with, also a deleted one; `None` for a trade without its origin or whose template is gone.
-    pub(super) fn template_of(&self, trade: &StoredTrade) -> Option<&TradeTemplate> {
-        self.template(trade.origin.as_ref()?.template_id)
-    }
-
-    /// The templates that can be picked (not deleted), as (id, name) for a dropdown.
-    pub(super) fn template_choices(&self) -> Vec<(i32, String)> {
-        visible_templates(&self.templates).iter().map(|t| (t.id, t.name.clone())).collect()
-    }
-
     /// The ticked templates that are not deleted, in the order of the list.
     fn checked_visible_templates(&self) -> Vec<TradeTemplate> {
-        visible_templates(&self.templates).into_iter().filter(|t| self.checked_templates.contains(&t.id)).cloned().collect()
+        visible_templates(&self.engine.templates).into_iter().filter(|t| self.checked_templates.contains(&t.id)).cloned().collect()
     }
 
     /// Imports several `.tpt` files in one go; a file that cannot be read is reported and skipped.
     fn import_template_files(&mut self, paths: &[std::path::PathBuf]) {
-        let close = self.market_close_hour_24();
+        let close = self.engine.market_close_hour_24();
         let mut imported = 0;
         let mut dropped = 0;
         let mut skipped = 0;
@@ -95,7 +69,7 @@ impl App {
         for path in paths {
             match read_export(path) {
                 Ok(export) => {
-                    let report = import_templates(&mut self.templates, export, close);
+                    let report = import_templates(&mut self.engine.templates, export, close);
                     imported += report.imported;
                     dropped += report.dropped_exit_conditions;
                     skipped += report.skipped_duplicates;
@@ -134,7 +108,7 @@ impl App {
     /// Delete / Export / Import over the saved templates, sorted by name.
     /// Opens the editor for a saved template (Edit button, or a double-click on its name).
     pub(super) fn edit_template(&mut self, id: i32) {
-        if let Some(t) = self.live_template(id) {
+        if let Some(t) = self.engine.live_template(id) {
             self.editing_template = Some(TemplateForm::load(t, false));
             self.template.error.clear();
         }
@@ -150,7 +124,7 @@ impl App {
             return;
         }
 
-        ui.heading(RichText::new(self.tr("Trade Templates", "Trade-Vorlagen")).color(self.heading_color()));
+        ui.heading(RichText::new(self.tr("Trade Templates", "Trade-Vorlagen")).color(self.engine.heading_color()));
         ui.add_space(8.0);
         self.templates_load_problem(ui);
         self.templates_toolbar(ui);
@@ -162,7 +136,7 @@ impl App {
 
         self.template_import_card(ui);
 
-        let rows: Vec<(i32, String, String, String, String)> = visible_templates(&self.templates)
+        let rows: Vec<(i32, String, String, String, String)> = visible_templates(&self.engine.templates)
             .iter()
             .map(|t| (t.id, t.name.clone(), t.trade_type.clone(), t.strategy.clone(), t.underlying_symbol.clone()))
             .collect();
@@ -245,7 +219,7 @@ impl App {
         egui::Frame::none().fill(card_bg()).inner_margin(egui::vec2(10.0, 8.0)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(crate::widgets::MetalButton::new(self.tr("+ Add", "+ Hinzufügen"))).clicked() {
-                    self.editing_template = Some(self.blank_template_form());
+                    self.editing_template = Some(self.engine.blank_template_form());
                     self.template.error.clear();
                 }
                 if ui.add_enabled(single.is_some(), crate::widgets::MetalButton::new(self.tr("Edit", "Bearbeiten"))).clicked() {
@@ -262,7 +236,7 @@ impl App {
                 if ui.add_enabled(!checked.is_empty(), crate::widgets::MetalButton::new(count(self.tr("Delete", "Löschen")))).clicked() {
                     // Soft delete: re-entry links from other templates keep
                     // pointing at a template that still exists.
-                    for t in self.templates.iter_mut().filter(|t| self.checked_templates.contains(&t.id)) {
+                    for t in self.engine.templates.iter_mut().filter(|t| self.checked_templates.contains(&t.id)) {
                         t.list_flags.is_deleted = true;
                     }
                     self.checked_templates.clear();
@@ -281,7 +255,7 @@ impl App {
                         }
                     }
                     if let Some(path) = dialog.save_file() {
-                        let export = build_export(&self.templates, &export_ids, self.market_close_hour_24());
+                        let export = build_export(&self.engine.templates, &export_ids, self.engine.market_close_hour_24());
                         let message = match write_export_to(&export, &path) {
                             Ok(path) => format!("Exported to file: {}", path.display()),
                             Err(error) => format!("Error Creating Export: {error}"),
@@ -365,26 +339,19 @@ impl App {
         }
     }
 
-    /// The distance between the strikes of `symbol` as TWS reported them in this session: from the options of the chains the app
-    /// loaded (each contract belongs to its symbol). `None` when TWS reported no strikes of the symbol.
-    pub(super) fn reported_strike_step(&self, symbol: &str) -> Option<super::Decimal> {
-        let strikes: Vec<super::Decimal> = self.chains.contracts.iter().filter(|c| c.symbol == symbol).filter_map(|c| crate::pricing::dec(c.strike)).collect();
-        crate::strikes::strike_step_of(&strikes)
-    }
-
     /// The Add/Edit Trade Template form. Labels, sections and
     /// which parts show for which selections are defined in `template_form`;
     /// the labels are English-only. The cards are in `template_editor`.
     fn template_editor_page(&mut self, ui: &mut egui::Ui, form: &mut TemplateForm) -> TemplateEditorOutcome {
         let mut outcome = TemplateEditorOutcome::Keep;
         // Widths are checked against the strikes TWS reported for this symbol in the current session.
-        form.strike_step = self.reported_strike_step(&form.symbol);
+        form.strike_step = self.engine.reported_strike_step(&form.symbol);
         let layout = form.layout();
         // The last save's errors outline every faulty field in red (and scroll to the first one).
         let errors = self.template.error.clone();
         let scroll_to_error = std::cell::Cell::new(self.template_ui.template_error_scroll);
-        let other_templates = self.template_choices();
-        let conditions: Vec<(u32, String)> = self.conditions.list.iter().map(|c| (c.id, c.name.clone())).collect();
+        let other_templates = self.engine.template_choices();
+        let conditions: Vec<(u32, String)> = self.engine.conditions.iter().map(|c| (c.id, c.name.clone())).collect();
         let ctx = template_editor::EditorContext {
             errors: &errors,
             scroll_to_error: &scroll_to_error,
@@ -392,7 +359,7 @@ impl App {
             other_templates: &other_templates,
             conditions: &conditions,
         };
-        ui.heading(RichText::new(self.tr("Trade Templates", "Trade-Vorlagen")).color(self.heading_color()));
+        ui.heading(RichText::new(self.tr("Trade Templates", "Trade-Vorlagen")).color(self.engine.heading_color()));
         ui.add_space(8.0);
         // The widest editor rows need ~900px; below that the form scrolls sideways instead of
         // cutting fields off at the right edge. Above it, cards still span the full width.
@@ -448,5 +415,44 @@ impl App {
         });
         self.template_ui.template_error_scroll = scroll_to_error.get();
         outcome
+    }
+}
+
+impl Engine {
+    /// A blank template form with the defaults of the settings: the Leftover Long Behavior the person chose under Settings > Trading Features.
+    fn blank_template_form(&self) -> TemplateForm {
+        let mut form = TemplateForm::new_template();
+        form.excess_long_behavior = match self.settings.long_strike_reuse() {
+            crate::storage::LongStrikeReuse::Sell => -1,
+            crate::storage::LongStrikeReuse::Ignore => 0,
+        };
+        form
+    }
+
+    /// The template with the id `id`, also a deleted one (a trade or a schedule may still refer to it).
+    pub(super) fn template(&self, id: i32) -> Option<&TradeTemplate> {
+        self.templates.iter().find(|t| t.id == id)
+    }
+
+    /// The template with the id `id` that is not deleted.
+    pub(super) fn live_template(&self, id: i32) -> Option<&TradeTemplate> {
+        self.template(id).filter(|t| !t.list_flags.is_deleted)
+    }
+
+    /// The template a trade was entered with, also a deleted one; `None` for a trade without its origin or whose template is gone.
+    pub(super) fn template_of(&self, trade: &StoredTrade) -> Option<&TradeTemplate> {
+        self.template(trade.origin.as_ref()?.template_id)
+    }
+
+    /// The templates that can be picked (not deleted), as (id, name) for a dropdown.
+    pub(super) fn template_choices(&self) -> Vec<(i32, String)> {
+        visible_templates(&self.templates).iter().map(|t| (t.id, t.name.clone())).collect()
+    }
+
+    /// The distance between the strikes of `symbol` as TWS reported them in this session: from the options of the chains the app
+    /// loaded (each contract belongs to its symbol). `None` when TWS reported no strikes of the symbol.
+    pub(super) fn reported_strike_step(&self, symbol: &str) -> Option<super::Decimal> {
+        let strikes: Vec<super::Decimal> = self.chains.contracts.iter().filter(|c| c.symbol == symbol).filter_map(|c| crate::pricing::dec(c.strike)).collect();
+        crate::strikes::strike_step_of(&strikes)
     }
 }

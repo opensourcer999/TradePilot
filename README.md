@@ -77,19 +77,22 @@ use it at your own risk.
   order that is refused or cannot be handed over is logged as `WARNING: order N NOT sent`
   and never recorded on a trade.
 - **Risk limits** (Settings > Safety Features) hold up every order that opens a position:
-  at most a set number of contracts open per symbol (default 20), no new position for the
-  rest of the day once today's loss has reached a set amount (default $1,000), and at most a
-  set number of new orders per minute (default 10). Orders that close or protect a position
-  are never held up.
+  at most a set number of contracts per symbol (default 20; open trades and opening orders still
+  working), no new position for the rest of the New York day once today's loss in dollars has
+  reached a set amount (default $1,000; trades in euros do not count, and the stop holds over a
+  restart), and at most a set number of new orders per minute (default 10). Orders that close
+  or protect a position are never held up.
 - While TWS has no connection to IB (message 1100) nothing is sent: the windows that send an order say why and grey out their send button.
 - TWS API connections are accepted only on localhost or a loopback IP because the protocol is unencrypted. For remote TWS, use a local SSH/VPN port forward and connect to localhost.
-- Invalid risk-limit values block new entries instead of silently turning a limit off. SMTP passwords are stored in the operating system's credential store and are excluded from settings files and backups.
+- Every number of the settings is checked: "Save Settings" refuses a value out of its range and
+  names the field, and while such a value is in effect (also one read from the settings file)
+  no new position is opened. A feature never falls back to another value than the one typed. SMTP passwords are stored in the operating system's credential store and are excluded from settings files and backups.
 - Immediate transmission is off by default; a confirmation window shows account, legs,
   limit and quantity before anything is sent. An order held in TWS for review is never
   changed or cancelled by TradePilot.
-- The **kill switch** (Instant Order page) blocks every further order and cancels every
-  order of TradePilot that may still be working, including stops; the log names the open
-  trades left without a stop.
+- The **kill switch** (Instant Order page) blocks every further order and cancels the opening
+  orders of TradePilot that may still be working; the stops, targets and close orders of open
+  trades stay working. It holds over a restart, and switching it off asks first.
 - A template trade is saved and counted once TWS reports it completely filled. If its order ends
   with only a part filled, the trade is saved for the filled contracts and gets its stop and target.
 - Other programs may trade through the same TWS: the id of every new order stays above all order
@@ -253,8 +256,7 @@ real TWS are ignored.
    the SPX price, or the price of the symbol chosen under Settings > Market Data.
 
 Outside market hours TWS sends no live index ticks; TradePilot then shows the last daily
-close (display only, never used as a trading price). With "Estimate SPX Extended Hours"
-switched on, the bar shows an estimate of SPX from SPY instead, marked as one. If no prices arrive although the
+close (display only, never used as a trading price); nothing is estimated. If no prices arrive although the
 connection is up, the same user is often logged in elsewhere (IBKR Mobile, Client Portal,
 a second TWS; error 10197): log out there and reconnect.
 
@@ -282,6 +284,15 @@ IB connection) it compares its trades with TWS: executions, positions and workin
 the source of truth; trades opened or closed elsewhere (another computer running TradePilot, by hand
 in TWS) are recognised from the executions. A stop or target of TradePilot that TWS still reports as
 working for a trade that is closed is cancelled, as it would open a new position.
+
+An option of an open trade or position whose market data line carries neither a bid nor an ask for
+60 seconds in the open US session is asked for again under a new id, and again every 60 seconds while
+it stays silent. The log has one warning when an option falls silent, a debug line for each further
+request, and one line when its quotes are back. This is not done while TWS is without its connection
+to IB or a data farm is down, and not for a line TWS refused (no market data subscription). A real
+session showed the options of its open trades without quotes for hours after the TWS session was
+taken over on another computer and taken back, while the other options had quotes. An open trade
+whose options have no ask is reported as "Trade Quotes Missing or Outdated" after two minutes.
 
 ## Passing the app on
 
@@ -336,7 +347,8 @@ the log view leaves files intact. The first entry after each start is preceded b
 - `app/strategy` - the pure trade logic without any I/O or screen: entry (strike selection, combo orders), exit (stops, profit targets, timed and early exits), conditions, templates and their editor form, trade rebuilding from executions, reconciliation, fees, pricing, reports, market calendar. Public items are documented; what comes in as an argument (including the time) is what makes it testable.
 - `app/core` - shared types and calculations.
 - `app/risk` - risk functions.
-- `app/broker` - broker and TWS integration.
+- `app/broker` - broker and TWS integration: the connection and the wire protocol.
+- `app/ib_types` - the data TWS exchanges about contracts, orders and positions, as plain types without I/O; `broker` and `strategy` both use them, so the trade logic does not depend on the connection.
 - `app/winui` - Windows-specific functions.
 
 ## Contributing

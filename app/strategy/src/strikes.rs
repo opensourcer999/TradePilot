@@ -49,10 +49,7 @@ pub fn strike_step_problem(symbol: &str, step: Option<Decimal>, text: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[test]
     fn the_step_is_the_smallest_gap_between_the_strikes_tws_reported() {

@@ -14,7 +14,6 @@ mod constants;
 mod decode;
 mod encode;
 mod events;
-mod order;
 mod wire;
 
 pub use connection::*;
@@ -22,7 +21,7 @@ pub use constants::*;
 pub use decode::*;
 pub use encode::*;
 pub use events::*;
-pub use order::*;
+pub use ib_types::*;
 pub use wire::*;
 
 #[cfg(test)]

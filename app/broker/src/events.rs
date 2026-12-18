@@ -1,6 +1,6 @@
 //! What a session reports (`TwsEvent`), what it is told (`TwsCommand`) and the rows it carries.
 
-use crate::{IbContract, IbOrder};
+use crate::{IbContract, IbOrder, OpenOrderInfo, OrderState, Position};
 
 /// What the app asks the TWS session to send.
 pub enum TwsCommand {
@@ -100,64 +100,6 @@ pub enum TwsCommand {
     },
 }
 
-/// What an `openOrder` message says about a working order: its contract and the order fields that come before every
-/// version-dependent part of the message (see `parse_open_order`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct OpenOrderInfo {
-    /// The order id.
-    pub order_id: i32,
-    /// The contract id (0 for a combo).
-    pub con_id: i32,
-    /// The symbol.
-    pub symbol: String,
-    /// The security type ("OPT", "BAG", ...).
-    pub sec_type: String,
-    /// The expiry (yyyyMMdd) of an option; empty for a combo.
-    pub expiry: String,
-    /// The strike of an option (0 for a combo).
-    pub strike: f64,
-    /// "P" or "C" for an option; empty for a combo.
-    pub right: String,
-    /// "BUY" or "SELL".
-    pub action: String,
-    /// The order's quantity.
-    pub total_quantity: f64,
-    /// "LMT", "STP", "STP LMT", "REL", "MKT", ...
-    pub order_type: String,
-    /// The limit price; `None` when the order has none.
-    pub limit_price: Option<f64>,
-    /// The stop price (or the offset of a relative or trailing order); `None` when the order has none.
-    pub aux_price: Option<f64>,
-    /// The time in force ("DAY", "GTC", ...).
-    pub tif: String,
-    /// The OCA group; empty without one.
-    pub oca_group: String,
-    /// The account.
-    pub account: String,
-    /// The order reference (`TraPi-12 (SL)` for an order of this app).
-    pub order_ref: String,
-    /// The API client that placed the order (`IBApi.Order.ClientId`).
-    pub client_id: i32,
-    /// The id TWS gives the order, the same for every client (`IBApi.Order.PermId`).
-    pub perm_id: i64,
-    /// The legs of a combo order (`IBApi.Contract.ComboLegs`); empty for an order of one contract, `None` when that part of the
-    /// message cannot be read (see `open_order_combo_legs`).
-    pub combo_legs: Option<Vec<OpenOrderLeg>>,
-    /// The stop price of a trailing stop (`IBApi.Order.TrailStopPrice`); `None` when TWS sends none.
-    pub trail_stop_price: Option<f64>,
-}
-
-/// One leg of a combo order as `openOrder` reports it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OpenOrderLeg {
-    /// The contract id of the leg.
-    pub con_id: i32,
-    /// How many of the leg go with one combo.
-    pub ratio: i32,
-    /// "BUY" or "SELL".
-    pub action: String,
-}
-
 /// One position of the portfolio as TWS values it (`updatePortfolio`): the figures TWS shows for it itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PortfolioRow {
@@ -165,41 +107,16 @@ pub struct PortfolioRow {
     pub account: String,
     /// The contract id.
     pub con_id: i32,
-    /// The quantity (negative = short); 0 once the position is closed.
-    pub quantity: f64,
-    /// The price per unit TWS values the position at.
-    pub market_price: f64,
+    /// The quantity (negative = short), exact as TWS sent it; 0 once the position is closed.
+    pub quantity: rust_decimal::Decimal,
+    /// The price per unit TWS values the position at. Each figure is `None` when TWS left it unset.
+    pub market_price: Option<rust_decimal::Decimal>,
     /// Quantity x price x multiplier (negative for a short position).
-    pub market_value: f64,
+    pub market_value: Option<rust_decimal::Decimal>,
     /// The average cost per contract (for an option the price times the multiplier).
-    pub average_cost: f64,
+    pub average_cost: Option<rust_decimal::Decimal>,
     /// The profit or loss not yet realized.
-    pub unrealized_pnl: f64,
-}
-
-/// One position TWS reports (`position`).
-#[derive(Clone)]
-pub struct Position {
-    /// The account.
-    pub account: String,
-    /// The contract id.
-    pub contract_id: String,
-    /// The symbol.
-    pub symbol: String,
-    /// The security type (OPT, STK ...).
-    pub security_type: String,
-    /// The expiry (yyyyMMdd) of an option or future; empty otherwise.
-    pub expiry: String,
-    /// The strike of an option (0 otherwise).
-    pub strike: f64,
-    /// "P" or "C" for an option; empty otherwise.
-    pub right: String,
-    /// How many units one contract stands for (100 for an SPX option, 50 for an ES option); `None` when TWS sends none (a stock).
-    pub multiplier: Option<f64>,
-    /// The quantity (negative = short).
-    pub quantity: f64,
-    /// The average cost, when TWS sends it (message version 3+).
-    pub average_cost: Option<f64>,
+    pub unrealized_pnl: Option<rust_decimal::Decimal>,
 }
 
 /// One real `IBApi.Execution` the Dashboard's "Trades today" grid draws its rows from - see
@@ -229,13 +146,13 @@ pub struct ExecutionRow {
     /// "P" or "C" for an option.
     pub right: String,
     /// The strike of an option.
-    pub strike: f64,
+    pub strike: rust_decimal::Decimal,
     /// "BOT" or "SLD".
     pub side: String,
-    /// The quantity (negative = short).
-    pub quantity: f64,
+    /// The contracts filled, exact as TWS sent them.
+    pub quantity: rust_decimal::Decimal,
     /// The price.
-    pub price: f64,
+    pub price: rust_decimal::Decimal,
 }
 
 /// What the TWS session reports to the app.
@@ -287,7 +204,7 @@ pub enum TwsEvent {
         /// The execution it belongs to (`ExecutionRow::exec_id`).
         exec_id: String,
         /// The amount charged.
-        commission: f64,
+        commission: rust_decimal::Decimal,
         /// Its currency.
         currency: String,
     },
@@ -324,13 +241,13 @@ pub enum TwsEvent {
         /// The order id.
         order_id: i32,
         /// TWS's order status (Submitted, Filled, Cancelled ...).
-        status: String,
-        /// Contracts filled so far.
-        filled: f64,
-        /// Contracts still open.
-        remaining: f64,
-        /// The average fill price (0 while nothing filled).
-        avg_fill_price: f64,
+        status: OrderState,
+        /// Contracts filled so far, exact as TWS sent it.
+        filled: rust_decimal::Decimal,
+        /// Contracts still open, exact as TWS sent it.
+        remaining: rust_decimal::Decimal,
+        /// The average fill price (0 while nothing filled); `None` when TWS sent no usable number.
+        avg_fill_price: Option<rust_decimal::Decimal>,
     },
     /// An order of this client that is still working in TWS (`openOrder`, see
     /// `TwsCommand::RequestOpenOrders`).
@@ -355,7 +272,7 @@ pub enum TwsEvent {
         /// The id TWS gives the order for every client; `None` when it cannot be read.
         perm_id: Option<i64>,
         /// TWS's order status.
-        status: String,
+        status: OrderState,
     },
     /// One position of the account with what TWS values it at (`updatePortfolio`, see `TwsCommand::SubscribePortfolio`).
     Portfolio(PortfolioRow),

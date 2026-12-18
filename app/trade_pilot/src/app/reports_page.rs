@@ -1,5 +1,6 @@
 //! The Reports page and the CSV export: the trades of a period, their figures, the equity curve, the days and the trade log.
 
+use super::engine::Engine;
 use super::{
     credit_summary, data_table, display_currency, display_percent, draw_gauge, empty_state, line_chart, mask_account, mode_dir, muted_text, profit_loss,
     reports, show_stored_day, text_primary, white_card, App, Decimal, GaugeSpec, PathBuf, ReportsTab, RichText, Session, StoredTrade, TableCell, TableColumn,
@@ -12,7 +13,8 @@ impl App {
     /// The stored trades whose opening day lies in the report period (both days included).
     pub(super) fn report_trades(&self) -> Vec<&StoredTrade> {
         let (start, end) = (self.reports.start.format("%Y-%m-%d").to_string(), self.reports.end.format("%Y-%m-%d").to_string());
-        self.trade_log
+        self.engine
+            .trade_log
             .iter()
             .filter(|t| {
                 !t.is_split()
@@ -29,7 +31,7 @@ impl App {
     pub(super) fn report_rows(&self) -> Vec<reports::ReportRow> {
         self.report_trades()
             .into_iter()
-            .filter_map(|t| Some(reports::ReportRow { day: t.day.clone(), side: reports::side_of(&t.trade_type), record: self.record_of(t)? }))
+            .filter_map(|t| Some(reports::ReportRow { day: t.day.clone(), side: reports::side_of(&t.trade_type), record: self.engine.record_of(t)? }))
             .collect()
     }
 
@@ -41,59 +43,19 @@ impl App {
 
     /// The period's trades, newest first, as CSV text.
     pub(super) fn report_csv(&self) -> String {
-        self.csv_of(self.report_trades())
-    }
-
-    /// `trades` newest first as CSV text.
-    pub(super) fn csv_of(&self, mut trades: Vec<&StoredTrade>) -> String {
-        trades.sort_by(|a, b| b.day.cmp(&a.day).then(b.order_id.cmp(&a.order_id)));
-        let rows: Vec<reports::CsvTrade<'_>> = trades
-            .iter()
-            .map(|t| reports::CsvTrade { trade: t, profit: self.record_of(t).and_then(|r| reports::profit(&r)), fees: self.fees_of(t).total() })
-            .collect();
-        reports::trades_csv(&rows, &|account| if account.chars().count() >= 8 { mask_account(&format!("IB:{account}")) } else { account.to_string() })
-    }
-
-    /// Writes `csv` as `name` to the `exports` folder of the mode (there is no file dialog) and returns where it is.
-    fn write_export(&self, name: &str, csv: &str) -> std::io::Result<PathBuf> {
-        let folder = mode_dir(self.link.trading_live)?.join("exports");
-        std::fs::create_dir_all(&folder)?;
-        let path = folder.join(name);
-        std::fs::write(&path, csv)?;
-        Ok(path)
+        self.engine.csv_of(self.report_trades())
     }
 
     /// "Export to CSV": writes the period's trades to the `exports` folder of the mode and says where.
     fn export_report_csv(&mut self) {
         let count = self.report_trades().len();
         let name = format!("TradePilot-Trades-{}_{}.csv", self.reports.start.format("%d-%m-%Y"), self.reports.end.format("%d-%m-%Y"));
-        let message = match self.write_export(&name, &self.report_csv()) {
+        let message = match self.engine.write_export(&name, &self.report_csv()) {
             Ok(path) => format!("{} {count} {} {}", self.tr("Exported", "Exportiert:"), self.tr("trade(s) to", "Trade(s) nach"), path.display()),
             Err(error) => format!("{}: {error}", self.tr("Export failed", "Export fehlgeschlagen")),
         };
         self.log(&message);
         self.reports.export_status = Some(message);
-    }
-
-    /// The automatic daily export (Settings > Database Backup): once the market has closed, the trades of the day are written to
-    /// `TradePilot-Trades-<DD-MM-YYYY>.csv` in the `exports` folder, whatever the filters of the Reports page. Asked every second; it does
-    /// its work once a day (an app started after the close exports once as well, the file of the day is then written again).
-    pub(super) fn daily_csv_tick(&mut self) {
-        let today = self.clock.local().format("%Y-%m-%d").to_string();
-        if !self.settings.daily_csv_export || self.market_session() != Session::AfterClose || self.csv_exported_day.as_deref() == Some(today.as_str()) {
-            return;
-        }
-        self.csv_exported_day = Some(today.clone());
-        let trades: Vec<&StoredTrade> = self.trade_log.iter().filter(|t| t.day == today).collect();
-        let (count, csv) = (trades.len(), self.csv_of(trades));
-        let name = format!("TradePilot-Trades-{}.csv", self.clock.local().format("%d-%m-%Y"));
-        if cfg!(test) {
-            return;
-        }
-        match self.write_export(&name, &csv) {
-            Ok(path) => self.log(&format!("Daily export: {count} trade(s) of today written to {}", path.display())),
-            Err(error) => self.log(&format!("WARNING: Daily export of the trades failed: {error}")),
-        }
     }
 
     /// The period's days, oldest first (see `reports::daily_totals`).
@@ -252,28 +214,17 @@ impl App {
         data_table(ui, "trade_log_table", &columns, &rows);
     }
 
-    fn preset_label(&self, preset: reports::Preset) -> &'static str {
-        use reports::Preset;
-        match preset {
-            Preset::Today => self.tr("Today", "Heute"),
-            Preset::Yesterday => self.tr("Yesterday", "Gestern"),
-            Preset::ThisWeek => self.tr("This week", "Diese Woche"),
-            Preset::Last7Days => self.tr("Last 7 days", "Letzte 7 Tage"),
-            Preset::ThisMonth => self.tr("This month", "Dieser Monat"),
-        }
-    }
-
     /// "Report Date" (a ready-made period that sets the two dates) and "Account" (limits the report to one account).
     fn report_period_and_account_pickers(&mut self, ui: &mut egui::Ui) {
-        let today = self.clock.local().date_naive();
+        let today = self.engine.clock.local().date_naive();
         let current = reports::Preset::of(self.reports.start, self.reports.end, today);
         ui.vertical(|ui| {
             ui.label(self.tr("Report Date", "Berichtsdatum"));
-            let shown = current.map_or(self.tr("Custom", "Eigener Zeitraum"), |p| self.preset_label(p));
+            let shown = current.map_or(self.tr("Custom", "Eigener Zeitraum"), |p| self.engine.preset_label(p));
             crate::widgets::metal_combo(ui, |ui| {
                 egui::ComboBox::from_id_salt("reports_preset").selected_text(shown).show_ui(ui, |ui| {
                     for preset in reports::Preset::ALL {
-                        if ui.selectable_label(current == Some(preset), self.preset_label(preset)).clicked() {
+                        if ui.selectable_label(current == Some(preset), self.engine.preset_label(preset)).clicked() {
                             (self.reports.start, self.reports.end) = preset.period(today);
                         }
                     }
@@ -281,7 +232,7 @@ impl App {
             });
         });
         ui.add_space(14.0);
-        let mut accounts: Vec<String> = self.trade_log.iter().map(|t| t.account.clone()).collect();
+        let mut accounts: Vec<String> = self.engine.trade_log.iter().map(|t| t.account.clone()).collect();
         accounts.sort();
         accounts.dedup();
         ui.vertical(|ui| {
@@ -307,7 +258,7 @@ impl App {
     /// "Strategy": limits the report to the trades of one strategy (the strategy of the template they were entered with);
     /// trades stored before the strategy was kept are listed as "(none)".
     fn report_strategy_picker(&mut self, ui: &mut egui::Ui) {
-        let mut strategies: Vec<String> = self.trade_log.iter().map(|t| t.strategy.clone()).collect();
+        let mut strategies: Vec<String> = self.engine.trade_log.iter().map(|t| t.strategy.clone()).collect();
         strategies.sort();
         strategies.dedup();
         let none = self.tr("(none)", "(keine)");
@@ -333,11 +284,11 @@ impl App {
     }
 
     pub(super) fn reports_page(&mut self, ui: &mut egui::Ui) {
-        if self.pending.trade_log_dirty {
+        if self.engine.pending.trade_log_dirty {
             self.reload_trade_log();
         }
         let period_before = (self.reports.start, self.reports.end);
-        ui.heading(RichText::new(self.tr("Reports", "Berichte")).color(self.heading_color()));
+        ui.heading(RichText::new(self.tr("Reports", "Berichte")).color(self.engine.heading_color()));
         ui.add_space(10.0);
         white_card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -515,5 +466,58 @@ impl App {
                 });
             }
         });
+    }
+}
+
+impl Engine {
+    /// `trades` newest first as CSV text.
+    pub(super) fn csv_of(&self, mut trades: Vec<&StoredTrade>) -> String {
+        trades.sort_by(|a, b| b.day.cmp(&a.day).then(b.order_id.cmp(&a.order_id)));
+        let rows: Vec<reports::CsvTrade<'_>> = trades
+            .iter()
+            .map(|t| reports::CsvTrade { trade: t, profit: self.record_of(t).and_then(|r| reports::profit(&r)), fees: self.fees_of(t).total() })
+            .collect();
+        reports::trades_csv(&rows, &|account| if account.chars().count() >= 8 { mask_account(&format!("IB:{account}")) } else { account.to_string() })
+    }
+
+    /// Writes `csv` as `name` to the `exports` folder of the mode (there is no file dialog) and returns where it is.
+    fn write_export(&self, name: &str, csv: &str) -> std::io::Result<PathBuf> {
+        let folder = mode_dir(self.link.trading_live)?.join("exports");
+        std::fs::create_dir_all(&folder)?;
+        let path = folder.join(name);
+        std::fs::write(&path, csv)?;
+        Ok(path)
+    }
+
+    /// The automatic daily export (Settings > Database Backup): once the market has closed, the trades of the day are written to
+    /// `TradePilot-Trades-<DD-MM-YYYY>.csv` in the `exports` folder, whatever the filters of the Reports page. Asked every second; it does
+    /// its work once a day (an app started after the close exports once as well, the file of the day is then written again).
+    pub(super) fn daily_csv_tick(&mut self) {
+        let today = self.clock.local().format("%Y-%m-%d").to_string();
+        if !self.settings.daily_csv_export || self.market_session() != Session::AfterClose || self.csv_exported_day.as_deref() == Some(today.as_str()) {
+            return;
+        }
+        self.csv_exported_day = Some(today.clone());
+        let trades: Vec<&StoredTrade> = self.trade_log.iter().filter(|t| t.day == today).collect();
+        let (count, csv) = (trades.len(), self.csv_of(trades));
+        let name = format!("TradePilot-Trades-{}.csv", self.clock.local().format("%d-%m-%Y"));
+        if cfg!(test) {
+            return;
+        }
+        match self.write_export(&name, &csv) {
+            Ok(path) => self.log(&format!("Daily export: {count} trade(s) of today written to {}", path.display())),
+            Err(error) => self.log(&format!("WARNING: Daily export of the trades failed: {error}")),
+        }
+    }
+
+    fn preset_label(&self, preset: reports::Preset) -> &'static str {
+        use reports::Preset;
+        match preset {
+            Preset::Today => self.tr("Today", "Heute"),
+            Preset::Yesterday => self.tr("Yesterday", "Gestern"),
+            Preset::ThisWeek => self.tr("This week", "Diese Woche"),
+            Preset::Last7Days => self.tr("Last 7 days", "Letzte 7 Tage"),
+            Preset::ThisMonth => self.tr("This month", "Dieser Monat"),
+        }
     }
 }

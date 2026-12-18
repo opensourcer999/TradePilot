@@ -303,6 +303,35 @@ pub fn plate_label(ui: &mut egui::Ui, text: RichText) -> egui::Response {
     response
 }
 
+/// A one-line label cut off with "…" when it does not fit, with exactly one tooltip. egui's own `Label::truncate`
+/// adds the full text as a tooltip whenever it cuts the text (egui 0.29.1 `widgets/label.rs`), so an own hover text on
+/// top of it showed two tooltips at once. Drawn and selectable like a `Label`, so copying with the mouse still works.
+pub fn truncated_label(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>, hover: Option<&str>) -> egui::Response {
+    let (pos, galley, mut response) = egui::Label::new(text).truncate().layout_in_ui(ui);
+    if ui.is_rect_visible(response.rect) {
+        if let Some(tip) = truncated_tooltip(galley.text(), galley.elided, hover) {
+            response = response.on_hover_text(tip);
+        }
+        let color = ui.style().visuals.text_color();
+        if ui.style().interaction.selectable_labels {
+            egui::text_selection::LabelSelectionState::label_text_selection(ui, &response, pos, galley, color, egui::Stroke::NONE);
+        } else {
+            ui.painter().galley(pos, galley, color);
+        }
+    }
+    response
+}
+
+/// The one tooltip of a `truncated_label`: the full text once it is cut off, the own hover text after it unless the
+/// full text already holds it, and only the own hover text while the label fits.
+pub(crate) fn truncated_tooltip(full: &str, elided: bool, hover: Option<&str>) -> Option<String> {
+    match (elided, hover) {
+        (false, hover) => hover.map(str::to_string),
+        (true, Some(hover)) if !full.contains(hover) => Some(format!("{full}\n\n{hover}")),
+        (true, _) => Some(full.to_string()),
+    }
+}
+
 /// Rounding of cards and panels.
 pub const CARD_ROUNDING: f32 = 8.0;
 
@@ -743,15 +772,9 @@ pub fn clear_selection_after_copy(ctx: &egui::Context) {
 /// (twice the font size) follow it.
 static GRID_FONT_SIZE: AtomicU32 = AtomicU32::new(14);
 
-/// The grid font size a settings text stands for: anything unreadable is the default 14, and the
-/// size stays between 10 and 24.
-fn grid_font_size_of(text: &str) -> u32 {
-    text.trim().parse::<u32>().unwrap_or(14).clamp(10, 24)
-}
-
-/// Sets the grid font size from the settings text (see `grid_font_size_of`).
-pub fn set_grid_font_size(text: &str) {
-    GRID_FONT_SIZE.store(grid_font_size_of(text), Ordering::Relaxed);
+/// Sets the grid font size, in points (the settings hold it to 10-24).
+pub fn set_grid_font_size(points: u32) {
+    GRID_FONT_SIZE.store(points, Ordering::Relaxed);
 }
 
 /// Settings > Appearance > "Mobile Friendly Grid": tables with tighter rows and spacing that leave out columns which would get too
@@ -1783,13 +1806,30 @@ pub fn change_chip(ui: &mut egui::Ui, percent: f64) -> egui::Response {
     response
 }
 
-/// The heading of a section of the Settings page: bold text above its rows, no filled bar.
-pub fn section_header(ui: &mut egui::Ui, title: &str) {
-    ui.label(RichText::new(title).size(15.0).strong().color(text_primary()));
+/// A group of the Settings page: its title on a metal strip (as the cards of the Instant Order page), its rows on a lighter field
+/// below it, and room before the next group, so each group stands out of the display on its own.
+pub fn settings_group(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    navy_bar(ui, title);
     ui.add_space(4.0);
+    // The rows keep `CARD_SCROLLBAR_GAP` free at their right edge themselves; the right margin is smaller by that much, so the
+    // field has the same room on both sides.
+    let margin = egui::Margin { left: 12.0, right: 2.0, top: 2.0, bottom: 4.0 };
+    egui::Frame::none().fill(card_bg()).stroke(egui::Stroke::new(1.0_f32, card_border())).rounding(6.0).inner_margin(margin).show(ui, |ui| {
+        ui.set_width((ui.available_width() - CARD_SCROLLBAR_GAP).max(0.0));
+        let outer = ROWS_IN_GROUP.with(|cell| cell.replace(0));
+        add_contents(ui);
+        ROWS_IN_GROUP.with(|cell| cell.set(outer));
+    });
+    ui.add_space(16.0);
 }
 
-/// One setting as a row: the name (and a short grey hint under it) on the left, the control on the right, a thin line below.
+thread_local! {
+    /// How many rows the group drawn now (`settings_group`) has so far: the first one has no line above it.
+    static ROWS_IN_GROUP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One setting as a row: the name (and a short grey hint under it) on the left, the control on the right, a thin line between it
+/// and the row before it in its group (none below the last row, where the field of the group ends).
 /// The control is laid out from the right edge; put several widgets into a `ui.horizontal` of their own to keep their order.
 pub fn setting_row(ui: &mut egui::Ui, title: &str, hint: &str, control: impl FnOnce(&mut egui::Ui)) {
     setting_row_noted(ui, title, hint, "", control);
@@ -1797,6 +1837,9 @@ pub fn setting_row(ui: &mut egui::Ui, title: &str, hint: &str, control: impl FnO
 
 /// Like `setting_row`, with an amber `note` under the hint, e.g. for a setting that is saved but has no effect yet.
 pub fn setting_row_noted(ui: &mut egui::Ui, title: &str, hint: &str, note: &str, control: impl FnOnce(&mut egui::Ui)) {
+    if ROWS_IN_GROUP.with(|cell| cell.replace(cell.get() + 1)) > 0 {
+        ui.add(egui::Separator::default().spacing(0.0));
+    }
     ui.add_space(6.0);
     let width = (ui.available_width() - CARD_SCROLLBAR_GAP).max(0.0);
     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1817,7 +1860,6 @@ pub fn setting_row_noted(ui: &mut egui::Ui, title: &str, hint: &str, note: &str,
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), control);
     });
     ui.add_space(6.0);
-    ui.add(egui::Separator::default().spacing(0.0));
 }
 
 /// The egui memory slot of the help window that is open: the name of its setting.
@@ -1860,6 +1902,30 @@ pub fn sentences(text: &str) -> Vec<&str> {
         parts.push(rest);
     }
     parts
+}
+
+/// A window in the middle of the screen that cannot be folded or resized: the frame of every question and message of the app.
+pub fn centered_window(title: impl Into<egui::WidgetText>) -> egui::Window<'static> {
+    egui::Window::new(title).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+}
+
+/// A yes/no question in the middle of the screen: `body` above the buttons `yes` and `no`. `Some(true)` in the frame yes is
+/// clicked, `Some(false)` for no, else `None`.
+pub fn confirm_dialog(ctx: &egui::Context, title: &str, body: impl FnOnce(&mut egui::Ui), yes: MetalButton, no: MetalButton) -> Option<bool> {
+    let mut answer = None;
+    centered_window(title).show(ctx, |ui| {
+        body(ui);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(yes).clicked() {
+                answer = Some(true);
+            }
+            if ui.add(no).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
 }
 
 /// The help of a setting as a card of the metal design: a "?" badge, `kicker` (where it belongs) and `title` on top, the first sentence of
@@ -2118,6 +2184,16 @@ pub fn price_readout(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cut_off_label_shows_one_tooltip_with_its_full_text_and_its_own_hover_text() {
+        use super::truncated_tooltip;
+        assert_eq!(truncated_tooltip("Nvidia jumps 11 %", true, None).as_deref(), Some("Nvidia jumps 11 %"));
+        assert_eq!(truncated_tooltip("Log folder: C:/logs", true, Some("C:/logs")).as_deref(), Some("Log folder: C:/logs"));
+        assert_eq!(truncated_tooltip("Market closed", true, Some("Opens 09:30")).as_deref(), Some("Market closed\n\nOpens 09:30"));
+        assert_eq!(truncated_tooltip("Market closed", false, Some("Opens 09:30")).as_deref(), Some("Opens 09:30"));
+        assert_eq!(truncated_tooltip("Nvidia jumps 11 %", false, None), None);
+    }
+
     use super::*;
 
     #[test]
@@ -2582,19 +2658,6 @@ mod tests {
         // It copied what Ctrl+C copies - and the selection is still there afterwards.
         let ctrl_c = frame(vec![egui::Event::Copy]);
         assert_eq!(ctrl_c.platform_output.copied_text, copied);
-    }
-
-    #[test]
-    fn the_grid_font_size_is_read_from_the_setting_and_kept_in_range() {
-        // The pure conversion: no shared state, so other tests that draw tables (and set the size of
-        // their settings) cannot get in the way.
-        for (text, expected) in [("14", 14), ("18", 18), (" 16 ", 16), ("12", 12)] {
-            assert_eq!(grid_font_size_of(text), expected, "{text}");
-        }
-        // Nonsense keeps the default, and too small or too big sizes are held to 10 and 24.
-        for (text, expected) in [("", 14), ("big", 14), ("-3", 14), ("2", 10), ("0", 10), ("99", 24)] {
-            assert_eq!(grid_font_size_of(text), expected, "{text:?}");
-        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use crate::storage::SymbolConfig;
 use broker::{ContractData, IbContract, TICK_ASK, TICK_BID, TICK_CLOSE, TICK_DELAYED_ASK, TICK_DELAYED_BID, TICK_DELAYED_CLOSE, TICK_DELAYED_LAST, TICK_LAST};
 use chrono::{Datelike, NaiveDate, Weekday};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 pub use strategy::trade_entry::option_trading_class;
 
 /// TWS's model option computation (`TickType.MODEL_OPTION`) and its delayed variant - the only
@@ -90,7 +90,7 @@ fn underlying_market(symbol: &str) -> Option<(&'static str, &'static str)> {
 /// The exchange and currency of `symbol`'s *options* - SMART/USD, except for the non-US-dollar indices
 /// `strategy::trade_entry::index_exchange_currency` knows by name (DAX, say), whose options do not clear through
 /// SMART at all. Without this, a position imported from TWS on one of them gets its orders and quote requests
-/// built as if it were a US stock, which TWS answers with nothing (see `App::check_missing_quotes`'s "Trade Quotes
+/// built as if it were a US stock, which TWS answers with nothing (see `Engine::check_missing_quotes`'s "Trade Quotes
 /// Missing").
 fn option_exchange_currency(symbol: &str) -> (&'static str, &'static str) {
     strategy::trade_entry::index_exchange_currency(symbol).unwrap_or(("SMART", "USD"))
@@ -163,9 +163,16 @@ pub struct OptionContract {
     pub updated: Option<String>,
     /// When the last bid/ask arrived (for "`OutDated`").
     pub updated_at: Option<Instant>,
+    /// When the live quote under `req_id` was asked for (`silent_lines`).
+    pub requested_at: Option<Instant>,
 }
 
 impl OptionContract {
+    /// Symbol, expiry, strike and right, as the log names an option.
+    pub fn label(&self) -> String {
+        format!("{} {} {} {}", self.symbol, self.expiry, self.strike, self.right)
+    }
+
     pub fn mid(&self) -> Option<f64> {
         match (self.bid, self.ask) {
             (Some(bid), Some(ask)) if bid >= 0.0 && ask >= 0.0 => Some(f64::midpoint(bid, ask)),
@@ -221,6 +228,8 @@ pub struct OptionChains {
     pub quotes_lookups: Vec<(String, String)>,
     /// The expiries TWS lists for each configured symbol.
     pub expiry_lookups: Vec<crate::option_params::OptionParamsLookup>,
+    /// The options (contract ids) whose silent line was reported with a warning and not yet reported back (`silent_lines`).
+    pub silent_reported: Vec<i32>,
 }
 
 /// What the open trades need of the chains that is not there yet (`OptionChains::trade_needs`).
@@ -392,6 +401,7 @@ impl OptionChains {
             implied_vol: None,
             updated: None,
             updated_at: None,
+            requested_at: None,
         });
         true
     }
@@ -402,14 +412,18 @@ impl OptionChains {
         before != self.pending_lookups.len()
     }
 
-    /// A price tick for an underlying (its last price, or the close while the market is shut) or
+    /// A price tick for an underlying (its last price; while the market is shut and no price is known yet, the close) or
     /// for a subscribed option (bid/ask). Returns the symbol whose chain should now be looked up,
     /// when this was its first price.
+    ///
+    /// The close tick is the close of the previous day (IB TWS API, Tick Types: tick 9 "Close Price"), so it never replaces a
+    /// price already known. On 18-12-2026 after the close TWS's option model used SPX 7306.67; once the line was asked for again,
+    /// the close tick 7196.60 came and the chain was laid around the day before.
     pub fn on_price(&mut self, ticker_id: i32, tick_type: i32, price: f64, market_open: bool, now: &str, at: Instant) -> Option<String> {
         if let Some(underlying) = self.underlyings.iter_mut().find(|u| u.req_id == ticker_id) {
             let is_last = matches!(tick_type, TICK_LAST | TICK_DELAYED_LAST);
             let is_close = matches!(tick_type, TICK_CLOSE | TICK_DELAYED_CLOSE);
-            if price > 0.0 && (is_last || (is_close && !market_open)) {
+            if price > 0.0 && (is_last || (is_close && !market_open && underlying.price.is_none())) {
                 underlying.price = Some(price);
                 underlying.price_at = Some(at);
                 if !underlying.chain_requested {
@@ -525,7 +539,23 @@ impl OptionChains {
             contract.implied_vol = None;
             contract.updated = None;
             contract.updated_at = None;
+            contract.requested_at = None;
         }
+    }
+
+    /// The options among `held_con_ids` whose line has carried neither a bid nor an ask for `after` since it was asked for, in a
+    /// US-listed symbol (the caller judges only while the US session is open). TWS refused lines are left out: asking again does
+    /// not start them. In a real session (18-12-2026) the options of the open trades showed no bid or ask for two hours after TWS
+    /// was back with IB (1102), while other options of the same chain had quotes.
+    pub fn silent_lines(&self, held_con_ids: &[i32], now: Instant, after: Duration) -> Vec<usize> {
+        self.contracts
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| held_con_ids.contains(&c.con_id) && option_exchange_currency(&c.symbol) == ("SMART", "USD"))
+            .filter(|(_, c)| c.req_id.is_some_and(|id| !self.refused_lines.contains(&id)))
+            .filter(|(_, c)| c.updated_at.is_none() && c.requested_at.is_some_and(|at| now.saturating_duration_since(at) >= after))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// Distinct expirations loaded for `symbol`, ascending.
@@ -610,6 +640,24 @@ mod tests {
         assert_eq!(chains.on_price(6001, TICK_LAST, 6700.0, true, "t", Instant::now()), Some("SPX".into()));
         assert_eq!(chains.on_price(6001, TICK_LAST, 6701.0, true, "t", Instant::now()), None);
         assert_eq!(chains.price("SPX"), Some(6701.0));
+    }
+
+    /// After the close of 18-12-2026 SPX stood at 7306.67 and the line asked for again sent the close of the day before, 7196.60. The
+    /// close only stands in while no price is known, and a last price replaces it.
+    #[test]
+    fn the_close_of_the_day_before_never_replaces_a_known_price() {
+        let mut chains = spx_chain();
+        chains.on_price(6001, TICK_LAST, 7306.67, false, "t", Instant::now());
+        chains.on_price(6001, TICK_CLOSE, 7196.6, false, "t", Instant::now());
+        assert_eq!(chains.price("SPX"), Some(7306.67));
+
+        let mut chains = spx_chain();
+        assert_eq!(chains.on_price(6001, TICK_CLOSE, 7196.6, false, "t", Instant::now()), Some("SPX".into()), "a stand-in before any last price");
+        assert_eq!(chains.price("SPX"), Some(7196.6));
+        chains.on_price(6001, TICK_LAST, 7306.67, false, "t", Instant::now());
+        assert_eq!(chains.price("SPX"), Some(7306.67));
+        chains.on_price(6001, TICK_CLOSE, 7196.6, false, "t", Instant::now());
+        assert_eq!(chains.price("SPX"), Some(7306.67));
     }
 
     #[test]
@@ -771,6 +819,7 @@ mod tests {
             implied_vol: None,
             updated: None,
             updated_at: None,
+            requested_at: None,
         });
         let wanted = vec![("SPX".to_string(), vec![expiry(4), expiry(-3), expiry(32)]), ("INTC".to_string(), vec![expiry(32), String::new()])];
         let needs = chains.trade_needs(&wanted);

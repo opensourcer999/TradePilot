@@ -2,6 +2,7 @@
 //! a fixed time of an open market. Nothing of the person's own data is shown: the settings, trades, schedules and templates read at the
 //! start are replaced, and the log is not written to. No order can be sent: the command channel leads nowhere.
 
+use super::engine::Engine;
 use super::{default_settings, App, ChainSymbol, Decimal, Instant, Lang, QuoteRow, StoredLeg, StoredTrade, TradeStatus, Underlying};
 use std::sync::mpsc;
 
@@ -97,33 +98,32 @@ impl App {
         if self.shot.is_none() {
             return;
         }
-        self.clock = Box::new(crate::clock::ShiftedClock::from_new_york(demo_moment()));
-        self.log_dir = None;
-        self.log_lines.clear();
-        self.file_log_lines.clear();
+        self.engine.clock = Box::new(crate::clock::ShiftedClock::from_new_york(demo_moment()));
+        self.engine.log_book = super::log_book::LogBook::new(None, None, false);
         let mut settings = default_settings();
         settings.lang = Lang::En;
-        self.apply_settings(settings);
-        self.settings_saved = self.current_settings();
-        self.templates.clear();
-        self.schedule.list.clear();
-        self.schedule.runs.clear();
-        self.today_trades.clear();
-        self.positions.clear();
-        self.exec_history.clear();
+        self.engine.apply_settings(settings);
+        self.settings_saved = self.engine.current_settings();
+        self.engine.templates.clear();
+        self.engine.schedule.list.clear();
+        self.engine.schedule.runs.clear();
+        self.engine.today_trades.clear();
+        self.engine.positions.clear();
+        self.engine.exec_history.clear();
 
         let (sender, _receiver) = mpsc::channel();
-        self.tws_cmd_sender = Some(sender);
-        self.session.server_version = Some("demo".to_string());
-        self.session.account_is_paper = Some(true);
-        self.link.trading_live = false;
+        self.engine.tws_cmd_sender = Some(sender);
+        self.engine.session.server_version = Some("demo".to_string());
+        self.engine.session.account_is_paper = Some(true);
+        self.engine.link.trading_live = false;
         self.instant.account = "DU0000000".into();
 
         let expiry = demo_moment().format("%Y%m%d").to_string();
         let spx = 5951.4;
-        self.quotes = vec![quote("SPX", spx, 5938.2, spx_curve()), quote("VIX", 14.85, 15.32, Vec::new()), quote("VIX9D", 13.9, 14.6, Vec::new())];
-        self.chains.symbols = ChainSymbol::from_settings(&[]);
-        self.chains.underlyings = vec![Underlying { symbol: "SPX".into(), req_id: 1, price: Some(spx), price_at: Some(Instant::now()), chain_requested: true }];
+        self.engine.quotes = vec![quote("SPX", spx, 5938.2, spx_curve()), quote("VIX", 14.85, 15.32, Vec::new()), quote("VIX9D", 13.9, 14.6, Vec::new())];
+        self.engine.chains.symbols = ChainSymbol::from_settings(&[]);
+        self.engine.chains.underlyings =
+            vec![Underlying { symbol: "SPX".into(), req_id: 1, price: Some(spx), price_at: Some(Instant::now()), chain_requested: true }];
         let option = |con_id: i32, right: &str, strike: f64, bid: f64, ask: f64| crate::option_chain::OptionContract {
             con_id,
             symbol: "SPX".into(),
@@ -138,8 +138,9 @@ impl App {
             implied_vol: None,
             updated: None,
             updated_at: Some(Instant::now()),
+            requested_at: None,
         };
-        self.chains.contracts = vec![
+        self.engine.chains.contracts = vec![
             option(9001, "P", 5880.0, 0.55, 0.60),
             option(9002, "P", 5870.0, 0.25, 0.30),
             option(9003, "C", 6020.0, 0.50, 0.55),
@@ -147,39 +148,36 @@ impl App {
             option(9005, "P", 5900.0, 0.95, 1.00),
             option(9006, "P", 5890.0, 0.55, 0.60),
         ];
-        self.trades_stored = vec![
+        self.engine.trades_stored = vec![
             demo_trade(1031, "PutSpread", "P", [(9007, "5850"), (9008, "5840")], 1, "0.90", Some((TradeStatus::Closed, "-0.45"))),
             demo_trade(1036, "CallSpread", "C", [(9009, "5990"), (9010, "6000")], 1, "1.05", Some((TradeStatus::Stopped, "-2.10"))),
             demo_trade(1041, "PutSpread", "P", [(9001, "5880"), (9002, "5870")], 2, "1.15", None),
             demo_trade(1044, "CallSpread", "C", [(9003, "6020"), (9004, "6030")], 2, "0.95", None),
             demo_trade(1052, "PutSpread", "P", [(9005, "5900"), (9006, "5890")], 1, "0.80", None),
         ];
-        self.trade_log = self.trades_stored.clone();
+        self.engine.trade_log = self.engine.trades_stored.clone();
         // The legs of two of the open put spreads as TWS reports them: quantity and the average cost per contract.
-        let position = |con_id: i32, strike: f64, quantity: f64, average_cost: f64| broker::Position {
+        let position = |con_id: i32, strike: i64, quantity: i64, average_cost: i64| broker::Position {
             account: "DU0000000".into(),
             contract_id: con_id.to_string(),
             symbol: "SPX".into(),
             security_type: "OPT".into(),
             expiry: expiry.clone(),
-            strike,
+            strike: strike.into(),
             right: "P".into(),
-            multiplier: Some(100.0),
-            quantity,
-            average_cost: Some(average_cost),
+            multiplier: Some(Decimal::ONE_HUNDRED),
+            quantity: quantity.into(),
+            average_cost: Some(average_cost.into()),
         };
-        self.positions = vec![
-            position(9001, 5880.0, -2.0, 231.0),
-            position(9002, 5870.0, 2.0, 116.0),
-            position(9005, 5900.0, -1.0, 152.0),
-            position(9006, 5890.0, 1.0, 72.0),
-        ];
-        self.loaded.positions_loaded = true;
+        self.engine.positions = vec![position(9001, 5880, -2, 231), position(9002, 5870, 2, 116), position(9005, 5900, -1, 152), position(9006, 5890, 1, 72)];
+        self.engine.loaded.positions_loaded = true;
         self.ui_state.trade_filter = "All".into();
-        self.demo_schedules();
-        self.refresh_trades(self.clock.instant(), true);
+        self.engine.demo_schedules();
+        self.engine.refresh_trades(self.engine.clock.instant(), true);
     }
+}
 
+impl Engine {
     /// Four schedules of the demo with today's runs: two done in the morning, two waiting for the afternoon. The runs are never saved.
     fn demo_schedules(&mut self) {
         use crate::schedule::{Days, QuantityRule, Schedule};

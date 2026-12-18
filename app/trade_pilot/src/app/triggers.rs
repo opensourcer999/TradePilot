@@ -3,6 +3,7 @@
 //! checked against the trigger (window, days, limits) and then starts a run like a schedule does, so the entry passes the
 //! same attempts, conditions, safety gate and risk checks.
 
+use super::engine::Engine;
 use super::{
     data_table_rows, empty_state, mask_account, muted_text, next_selection, visible_templates, white_card, App, EditorData, EditorOutcome, RichText,
     StoredTrade, TableCell, TableColumn,
@@ -14,7 +15,7 @@ use crate::storage::TimedExit;
 use crate::trigger::{load_triggers, triggers_path, upsert, Trigger};
 use crate::trigger_form::TriggerForm;
 use crate::webhook::{Report, WebhookConfig, WebhookServer};
-use crate::widgets::{section_header, setting_row, toggle_switch};
+use crate::widgets::{setting_row, settings_group, toggle_switch};
 use eframe::egui;
 use std::sync::mpsc::Receiver;
 
@@ -53,18 +54,10 @@ pub(super) struct TriggerState {
 }
 
 impl App {
-    /// The schedule a run enters by: the one embedded in a re-entry or a trigger run, else the one of the list.
-    pub(super) fn schedule_of_run(&self, run: &ScheduleRun) -> Option<crate::schedule::Schedule> {
-        run.reentry
-            .as_ref()
-            .map(|reentry| reentry.schedule.clone())
-            .or_else(|| run.trigger.as_ref().map(|trigger| trigger.schedule.clone()))
-            .or_else(|| self.schedule.list.iter().find(|s| s.id == run.schedule_id).cloned())
-    }
-
     /// Loads the triggers of a mode; a file that could not be read is reported and never overwritten.
     pub(super) fn load_mode_triggers(&mut self, live: bool) {
-        let loaded = load_triggers(live, &self.clock.local().format("%Y%m%d-%H%M%S").to_string());
+        // The whole state goes, the webhook receiver too: it is started again with the token of this mode (`sync_webhook_server`).
+        let loaded = load_triggers(live, &self.engine.clock.local().format("%Y%m%d-%H%M%S").to_string());
         self.triggers = TriggerState { list: loaded.items, load_problem: loaded.problem, save_blocked: loaded.save_blocked, ..TriggerState::default() };
         if let Some(problem) = &self.triggers.load_problem {
             let message = format!("WARNING: triggers: {problem}");
@@ -83,34 +76,27 @@ impl App {
         if cfg!(test) {
             return;
         }
-        if let Err(error) = triggers_path(self.link.trading_live).and_then(|path| write_to(&path, &self.triggers.list)) {
+        if let Err(error) = triggers_path(self.engine.link.trading_live).and_then(|path| write_to(&path, &self.triggers.list)) {
             let message = format!("The triggers could not be saved: {error}");
             self.log(&format!("WARNING: {message}"));
             self.triggers.status = Some(message);
         }
     }
 
-    /// A trigger as the person knows it: its name (or id) and template.
-    fn trigger_label(&self, trigger: &Trigger) -> String {
-        let template = self.template(trigger.base.template_id).map_or("?", |t| t.name.as_str());
-        let name = if trigger.base.name.is_empty() { format!("Trigger {}", trigger.base.id) } else { trigger.base.name.clone() };
-        format!("{name} - {template}")
-    }
-
     /// "Save Trigger": stores it, or keeps the page open with the faulty fields outlined.
     fn save_trigger_form(&mut self, form: TriggerForm) {
-        let template_ids: Vec<i32> = visible_templates(&self.templates).iter().map(|t| t.id).collect();
-        let condition_ids: Vec<u32> = self.conditions.list.iter().map(|c| c.id).collect();
+        let template_ids: Vec<i32> = visible_templates(&self.engine.templates).iter().map(|t| t.id).collect();
+        let condition_ids: Vec<u32> = self.engine.conditions.iter().map(|c| c.id).collect();
         let context = CheckContext {
             template_ids: &template_ids,
-            accounts: &self.session.managed_accounts,
+            accounts: &self.engine.session.managed_accounts,
             condition_ids: &condition_ids,
             other_schedule_ids: &[],
             local_offset_minutes: 0,
         };
         match form.to_trigger(&context) {
             Ok(trigger) => {
-                let label = self.trigger_label(&trigger);
+                let label = self.engine.trigger_label(&trigger);
                 let id = upsert(&mut self.triggers.list, trigger);
                 self.triggers.selected = Some(id);
                 self.triggers.errors.clear();
@@ -148,7 +134,7 @@ impl App {
             }
             return;
         }
-        ui.heading(RichText::new(self.tr("Webhooks / Triggers", "Webhooks / Trigger")).color(self.heading_color()));
+        ui.heading(RichText::new(self.tr("Webhooks / Triggers", "Webhooks / Trigger")).color(self.engine.heading_color()));
         ui.add_space(8.0);
         if let Some(problem) = &self.triggers.load_problem {
             ui.colored_label(
@@ -193,8 +179,8 @@ impl App {
             .list
             .iter()
             .map(|t| {
-                let template = self.templates.iter().find(|template| template.id == t.base.template_id);
-                let condition = self.conditions.list.iter().find(|c| c.id == t.base.condition_id).map_or_else(String::new, |c| c.name.clone());
+                let template = self.engine.templates.iter().find(|template| template.id == t.base.template_id);
+                let condition = self.engine.conditions.iter().find(|c| c.id == t.base.condition_id).map_or_else(String::new, |c| c.name.clone());
                 let (start, end) = t.window_label();
                 vec![
                     TableCell::new(t.entry_label()),
@@ -265,7 +251,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         crate::theme::negative_text(),
-                        format!("{} {}?", self.tr("Delete the trigger", "Trigger löschen:"), self.trigger_label(&trigger)),
+                        format!("{} {}?", self.tr("Delete the trigger", "Trigger löschen:"), self.engine.trigger_label(&trigger)),
                     );
                     if ui.add(crate::widgets::MetalButton::new(self.tr("Yes, delete", "Ja, löschen"))).clicked() {
                         self.triggers.list.retain(|t| t.base.id != id);
@@ -284,22 +270,22 @@ impl App {
 
     /// The Add/Edit page of a trigger.
     fn trigger_editor_page(&mut self, ui: &mut egui::Ui, form: &mut TriggerForm) -> EditorOutcome {
-        ui.heading(RichText::new(self.tr("Webhooks / Triggers", "Webhooks / Trigger")).color(self.heading_color()));
+        ui.heading(RichText::new(self.tr("Webhooks / Triggers", "Webhooks / Trigger")).color(self.engine.heading_color()));
         ui.add_space(8.0);
-        let templates = self.template_choices();
-        let conditions: Vec<(u32, String)> = self.conditions.list.iter().map(|c| (c.id, c.name.clone())).collect();
+        let templates = self.engine.template_choices();
+        let conditions: Vec<(u32, String)> = self.engine.conditions.iter().map(|c| (c.id, c.name.clone())).collect();
         let errors = self.triggers.errors.clone();
         let scroll_to_error = std::cell::Cell::new(self.triggers.error_scroll);
 
         let data = EditorData {
             templates: &templates,
-            accounts: &self.session.managed_accounts,
+            accounts: &self.engine.session.managed_accounts,
             conditions: &conditions,
             other_schedules: &[],
             errors: &errors,
             scroll_to_error: &scroll_to_error,
             local_offset_minutes: 0,
-            today: self.clock.new_york().date(),
+            today: self.engine.clock.new_york().date(),
         };
         let hint = if form.base.id == 0 {
             "A webhook signal names this trigger by its TriggerID, which it gets when it is saved.".to_string()
@@ -328,7 +314,7 @@ impl App {
 
     /// Starts or stops the receiver as Settings > Trading Features asks.
     pub(super) fn sync_webhook_server(&mut self) {
-        let wanted = self.settings.mail_flags.webhook_triggers_enabled;
+        let wanted = self.engine.settings.mail_flags.webhook_triggers_enabled;
         if !wanted {
             if self.triggers.server.take().is_some() {
                 self.log("Webhook receiver stopped");
@@ -339,16 +325,17 @@ impl App {
             return;
         }
         let config = if cfg!(test) {
-            WebhookConfig { port: 0, ..WebhookConfig::generated() }
+            WebhookConfig::generated().map(|config| WebhookConfig { port: 0, ..config })
         } else {
-            match crate::storage::mode_dir(self.link.trading_live).and_then(|dir| WebhookConfig::load_or_create(&dir.join("webhook.json"))) {
-                Ok(config) => config,
-                Err(error) => {
-                    let message = format!("The webhook receiver could not start: its settings cannot be read or written ({error})");
-                    self.log(&format!("WARNING: {message}"));
-                    self.triggers.status = Some(message);
-                    return;
-                }
+            crate::storage::mode_dir(self.engine.link.trading_live).and_then(|dir| WebhookConfig::load_or_create(&dir.join("webhook.json")))
+        };
+        let config = match config {
+            Ok(config) => config,
+            Err(error) => {
+                let message = format!("The webhook receiver could not start: its settings cannot be read or written ({error})");
+                self.log(&format!("WARNING: {message}"));
+                self.triggers.status = Some(message);
+                return;
             }
         };
         match WebhookServer::start(&config, self.triggers.webhook_now.unwrap_or(crate::clock::SystemClock::unix_seconds)) {
@@ -388,7 +375,7 @@ impl App {
             self.process_trigger(id);
         }
         if !close.is_empty() {
-            self.process_close_triggers(close);
+            self.engine.process_close_triggers(close);
         }
     }
 
@@ -402,14 +389,14 @@ impl App {
         if watched.is_empty() {
             return;
         }
-        self.watch_minute_bars("SPX");
-        let mark = self.minute_bar_mark("SPX");
+        self.engine.watch_minute_bars("SPX");
+        let mark = self.engine.minute_bar_mark("SPX");
         if mark.is_none() || mark == self.triggers.ema_mark {
             return;
         }
         self.triggers.ema_mark = mark;
         for (id, cross) in watched {
-            let Some(reading) = self.ema_reading("SPX", cross.fast, cross.slow) else { continue };
+            let Some(reading) = self.engine.ema_reading("SPX", cross.fast, cross.slow) else { continue };
             let previous = self.triggers.ema_seen.insert(id, (reading.date.clone(), reading.count));
             let Some((date, count)) = previous else { continue };
             if date == reading.date || reading.count.saturating_sub(count) > 2 || !cross.crossed(reading.before, reading.now) {
@@ -427,7 +414,7 @@ impl App {
     /// The entry of the trigger `id`, if it is allowed now: a run is started.
     fn process_trigger(&mut self, id: u32) {
         let tag = format!("Trigger {id}");
-        if self.daily_target_reached_today() {
+        if self.engine.daily_target_reached_today() {
             self.log(&format!("{tag}: skipped - the daily profit target is reached"));
             return;
         }
@@ -435,25 +422,37 @@ impl App {
             self.log(&format!("{tag}: skipped - there is no such trigger"));
             return;
         };
-        let now = self.clock.new_york();
-        let started = self.schedule.runs.iter().filter(|run| run.day == now.date() && run.trigger.as_ref().is_some_and(|t| t.trigger_id == id)).count();
+        let now = self.engine.clock.new_york();
+        let started = self.engine.schedule.runs.iter().filter(|run| run.day == now.date() && run.trigger.as_ref().is_some_and(|t| t.trigger_id == id)).count();
+        // Entries still on their way count as open: two signals in a row would otherwise both pass the limit before either fills.
+        let entering = self
+            .engine
+            .schedule
+            .runs
+            .iter()
+            .filter(|run| {
+                matches!(run.status, RunStatus::Waiting | RunStatus::Paused | RunStatus::Working) && run.trigger.as_ref().is_some_and(|t| t.trigger_id == id)
+            })
+            .count();
         let open = self
+            .engine
             .trades_stored
             .iter()
             .filter(|t| t.is_open() && t.account == trigger.base.account && t.origin.as_ref().is_some_and(|o| o.trigger == id))
-            .count();
+            .count()
+            + entering;
         if let Err(refusal) = trigger.check(now, started, open) {
             self.log(&format!("{tag}: skipped - {}", refusal.text()));
             return;
         }
-        if !self.templates.iter().any(|t| t.id == trigger.base.template_id && !t.list_flags.is_deleted) {
+        if !self.engine.templates.iter().any(|t| t.id == trigger.base.template_id && !t.list_flags.is_deleted) {
             self.log(&format!("{tag}: skipped - the template {} does not exist (or is deleted)", trigger.base.template_id));
             return;
         }
-        let run_id = next_id(&self.schedule.runs);
-        let start = self.clock.utc();
+        let run_id = next_id(&self.engine.schedule.runs);
+        let start = self.engine.clock.utc();
         let minutes = i64::from(trigger.base.expiration_minutes.max(1));
-        self.schedule.runs.push(ScheduleRun {
+        self.engine.schedule.runs.push(ScheduleRun {
             id: run_id,
             schedule_id: 0,
             day: now.date(),
@@ -471,36 +470,16 @@ impl App {
                 strategy: trigger.strategy.clone(),
             }),
         });
-        self.save_schedule_runs();
-        self.log(&format!("{tag}: processed - schedule run {run_id} created ({})", self.trigger_label(&trigger)));
-        self.schedule.runner_checked_at = None;
+        self.engine.save_schedule_runs();
+        self.log(&format!("{tag}: processed - schedule run {run_id} created ({})", self.engine.trigger_label(&trigger)));
+        self.engine.schedule.runner_checked_at = None;
     }
 
-    /// The open trades entered by the triggers `ids` are closed now (the exit of the template: market, or limit first).
-    fn process_close_triggers(&mut self, ids: &[u32]) {
-        let now = self.clock.new_york();
-        let mut closed = 0;
-        for index in 0..self.trades_stored.len() {
-            let Some(trade) = self.trades_stored.get(index).filter(|t| t.is_open() && t.close_order_id.is_none()).cloned() else { continue };
-            let Some(origin) = trade.origin.clone().filter(|o| ids.contains(&o.trigger) && o.trigger != 0) else { continue };
-            let limit = self.template(origin.template_id).is_some_and(|t| t.exit_flags.exit_order_limit);
-            self.log(&format!("Trigger {} - close {}", origin.trigger, trade.label()));
-            let mut updated: StoredTrade = trade;
-            updated.timed_exit = Some(TimedExit { at: now.format("%Y-%m-%d %H:%M").to_string(), limit });
-            self.save_trade(index, updated);
-            closed += 1;
-        }
-        if closed == 0 {
-            self.log(&format!("Close trigger {ids:?}: no open trade of these triggers"));
-        }
-    }
-
-    /// The card "Webhook Triggers" of Settings > Trading Features: the switch, the test, the token.
+    /// The group "Webhook Triggers" of Settings > Trading Features: the switch, the test, the token.
     pub(super) fn webhook_settings_card(&mut self, ui: &mut egui::Ui) {
-        white_card(ui, |ui| {
-            section_header(ui, self.tr("Webhook Triggers", "Webhook-Trigger"));
+        settings_group(ui, self.tr("Webhook Triggers", "Webhook-Trigger"), |ui| {
             setting_row(ui, self.tr("Webhook triggers", "Webhook-Trigger"), "", |ui| {
-                toggle_switch(ui, &mut self.settings.mail_flags.webhook_triggers_enabled);
+                toggle_switch(ui, &mut self.engine.settings.mail_flags.webhook_triggers_enabled);
             });
             let running = self.triggers.server.is_some();
             setting_row(ui, self.tr("Test and token", "Test und Token"), "", |ui| {
@@ -545,11 +524,18 @@ impl App {
 
     /// Makes a new token for the receiver (the old one stops working) and restarts it.
     pub(super) fn regenerate_webhook_token(&mut self) {
-        let Some((server, _, config)) = self.triggers.server.take() else { return };
-        let fresh = WebhookConfig { port: config.port, ..WebhookConfig::generated() };
+        let Some((server, receiver, config)) = self.triggers.server.take() else { return };
+        let fresh = match WebhookConfig::generated() {
+            Ok(fresh) => WebhookConfig { port: config.port, ..fresh },
+            Err(error) => {
+                self.log(&format!("WARNING: No new webhook token: {error} - the old one stays"));
+                self.triggers.server = Some((server, receiver, config));
+                return;
+            }
+        };
         drop(server);
         if !cfg!(test) {
-            if let Err(error) = crate::storage::mode_dir(self.link.trading_live).and_then(|dir| fresh.save(&dir.join("webhook.json"))) {
+            if let Err(error) = crate::storage::mode_dir(self.engine.link.trading_live).and_then(|dir| fresh.save(&dir.join("webhook.json"))) {
                 self.log(&format!("WARNING: The new webhook token could not be saved: {error}"));
                 return;
             }
@@ -565,9 +551,46 @@ impl App {
             return;
         };
         let config = WebhookConfig { port: self.triggers.server.as_ref().map_or(config.port, |(server, _, _)| server.port()), ..config.clone() };
-        match crate::webhook::send_test(&config, self.clock.utc()) {
+        match crate::webhook::send_test(&config, self.engine.clock.utc()) {
             Ok(answer) => self.log(&format!("Webhook test sent: {answer}")),
             Err(error) => self.log(&format!("WARNING: Webhook test failed: {error}")),
+        }
+    }
+}
+
+impl Engine {
+    /// The schedule a run enters by: the one embedded in a re-entry or a trigger run, else the one of the list.
+    pub(super) fn schedule_of_run(&self, run: &ScheduleRun) -> Option<crate::schedule::Schedule> {
+        run.reentry
+            .as_ref()
+            .map(|reentry| reentry.schedule.clone())
+            .or_else(|| run.trigger.as_ref().map(|trigger| trigger.schedule.clone()))
+            .or_else(|| self.schedule.list.iter().find(|s| s.id == run.schedule_id).cloned())
+    }
+
+    /// A trigger as the person knows it: its name (or id) and template.
+    fn trigger_label(&self, trigger: &Trigger) -> String {
+        let template = self.template(trigger.base.template_id).map_or("?", |t| t.name.as_str());
+        let name = if trigger.base.name.is_empty() { format!("Trigger {}", trigger.base.id) } else { trigger.base.name.clone() };
+        format!("{name} - {template}")
+    }
+
+    /// The open trades entered by the triggers `ids` are closed now (the exit of the template: market, or limit first).
+    fn process_close_triggers(&mut self, ids: &[u32]) {
+        let now = self.clock.new_york();
+        let mut closed = 0;
+        for index in 0..self.trades_stored.len() {
+            let Some(trade) = self.trades_stored.get(index).filter(|t| t.is_open() && t.close_order_id.is_none()).cloned() else { continue };
+            let Some(origin) = trade.origin.clone().filter(|o| ids.contains(&o.trigger) && o.trigger != 0) else { continue };
+            let limit = self.template(origin.template_id).is_some_and(|t| t.exit_flags.exit_order_limit);
+            self.log(&format!("Trigger {} - close {}", origin.trigger, trade.label()));
+            let mut updated: StoredTrade = trade;
+            updated.timed_exit = Some(TimedExit { at: now.format("%Y-%m-%d %H:%M").to_string(), limit });
+            self.save_trade(index, updated);
+            closed += 1;
+        }
+        if closed == 0 {
+            self.log(&format!("Close trigger {ids:?}: no open trade of these triggers"));
         }
     }
 }

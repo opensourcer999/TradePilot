@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["core", "risk", "broker", "strategy", "winui", "trade_pilot"]
+members = ["core", "ib_types", "risk", "broker", "strategy", "winui", "trade_pilot"]
 
 # `strategy` holds the pure trading logic (rebuilding trades, fees, pricing, reports, templates, calendar)
-# without any I/O or UI; `backtest` is deliberately omitted because the app has no backtesting feature.
+# without any I/O or UI; it uses the TWS data types of `ib_types`, not the connection in `broker`; `backtest` is deliberately omitted because the app has no backtesting feature.
 
 [workspace.package]
 license = "Apache-2.0"

@@ -1,6 +1,7 @@
 //! Helpers for the tests: a folder of its own in the temporary folder of the system that is removed again when the test is over
 //! (also when it fails), so a run of the tests leaves nothing behind.
 
+use rust_decimal::Decimal;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -37,6 +38,11 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ignored = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The number written in `text` ("1.25", "-3"), for figures in tests.
+pub fn d(text: &str) -> Decimal {
+    text.parse().unwrap()
 }
 
 #[cfg(test)]

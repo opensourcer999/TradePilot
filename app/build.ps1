@@ -7,11 +7,16 @@ Usage:
   .\build.ps1 -Debug         # debug build (faster to build, slower to run)
   .\build.ps1 -Debug -Run    # debug build, then start the app
   .\build.ps1 -SkipClippy    # build without the Clippy pass before it
+
+A release build also writes tradePilot.lnk next to the exe and copies it to the desktop
+(-DesktopDir picks another folder). The shortcut points to the exe of this build, so it always
+starts the current version.
 #>
 param(
     [switch]$Run,
     [switch]$Debug,
-    [switch]$SkipClippy
+    [switch]$SkipClippy,
+    [string]$DesktopDir = [Environment]::GetFolderPath("Desktop")
 )
 
 $ErrorActionPreference = "Stop"
@@ -142,6 +147,28 @@ if ($productVersion) {
     }
 } else {
     Write-Host "No product version found; older versioned files are kept." -ForegroundColor Yellow
+}
+
+if (-not $Debug -and (Test-Path -LiteralPath $finalExePath)) {
+    # Written after every release build: the old versioned exe has just been deleted, the shortcut
+    # moves on to the new one in the same step.
+    $shortcutPath = Join-Path $outDir "tradePilot.lnk"
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $shortcut = $shell.CreateShortcut($shortcutPath)
+        $shortcut.TargetPath = $finalExePath
+        $shortcut.WorkingDirectory = $outDir
+        $shortcut.IconLocation = "$finalExePath,0"
+        $shortcut.Description = "TradePilot"
+        $shortcut.Save()
+        Write-Host "Shortcut updated: $shortcutPath" -ForegroundColor Green
+        if ($DesktopDir) {
+            Copy-Item -LiteralPath $shortcutPath -Destination (Join-Path $DesktopDir "tradePilot.lnk") -Force
+            Write-Host "Shortcut copied to the desktop: $DesktopDir" -ForegroundColor Green
+        }
+    } catch {
+        Write-Host "Note: could not write the shortcut ($($_.Exception.Message)) - carrying on." -ForegroundColor Yellow
+    }
 }
 
 Write-Phase "Publish exe"

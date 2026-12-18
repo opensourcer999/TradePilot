@@ -16,10 +16,10 @@ fn executions_are_listed_newest_first_and_equal_times_keep_the_later_one_on_top(
         expiry: String::new(),
         sec_type: "OPT".into(),
         right: "P".into(),
-        strike: 0.0,
+        strike: d("0.0"),
         side: "BOT".into(),
-        quantity: 1.0,
-        price: 1.0,
+        quantity: rust_decimal::Decimal::from(1),
+        price: d("1.0"),
     };
     let list = [at("20261116 09:35:12", "a"), at("20261116 10:02:00", "b"), at("20261116 09:35:12", "c"), at("20261115 15:59:59", "d")];
     let ids: Vec<&str> = newest_first(&list).iter().map(|e| e.exec_id.as_str()).collect();
@@ -30,9 +30,9 @@ fn executions_are_listed_newest_first_and_equal_times_keep_the_later_one_on_top(
 #[test]
 fn a_row_shows_no_value_once_tws_reports_no_position_left_for_its_trade() {
     let (mut app, _commands) = connected_app();
-    app.trades_stored.push(stored_put_spread());
+    app.engine.trades_stored.push(stored_put_spread());
     // TWS has reported its positions (none of them this trade's legs): valuing it live would show a leftover quote, not the truth.
-    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.engine.event_sender.send(TwsEvent::PositionsEnd).unwrap();
     app.poll_tws();
     let row = app.trade_row_views().into_iter().next().unwrap();
     assert_eq!((row.bid.as_str(), row.ask.as_str(), row.profit.as_str()), ("-", "-", "-"));
@@ -52,22 +52,22 @@ fn a_trade_without_live_quotes_is_valued_at_the_tws_portfolio_prices_and_says_so
         long_put: Some(StoredLeg { con_id: 22, strike: "24100".into() }),
         ..stored_put_spread()
     };
-    app.trades_stored.push(dax.clone());
+    app.engine.trades_stored.push(dax.clone());
     let position = |con_id: i32, quantity: f64, average_cost: f64| broker::Position {
         account: dax.account.clone(),
         contract_id: con_id.to_string(),
         symbol: "DAX".into(),
         security_type: "OPT".into(),
         expiry: dax.expiry.clone(),
-        strike: 0.0,
+        strike: d("0.0"),
         right: "P".into(),
-        multiplier: Some(5.0),
-        quantity,
-        average_cost: Some(average_cost),
+        multiplier: Some(d("5.0")),
+        quantity: crate::pricing::dec(quantity).unwrap(),
+        average_cost: crate::pricing::dec(average_cost),
     };
-    app.tws_sender.send(TwsEvent::Position(position(21, -1.0, 1002.3))).unwrap();
-    app.tws_sender.send(TwsEvent::Position(position(22, 1.0, 685.7))).unwrap();
-    app.tws_sender.send(TwsEvent::PositionsEnd).unwrap();
+    app.engine.event_sender.send(TwsEvent::Position(position(21, -1.0, 1002.3))).unwrap();
+    app.engine.event_sender.send(TwsEvent::Position(position(22, 1.0, 685.7))).unwrap();
+    app.engine.event_sender.send(TwsEvent::PositionsEnd).unwrap();
     app.poll_tws();
     let row = app.trade_row_views().into_iter().next().unwrap();
     assert_eq!((row.mid.as_str(), row.profit.as_str(), row.value_note.is_some()), ("-", "-", false), "nothing known yet");
@@ -75,14 +75,14 @@ fn a_trade_without_live_quotes_is_valued_at_the_tws_portfolio_prices_and_says_so
     let portfolio = |con_id: i32, quantity: f64, market_price: f64, average_cost: f64| broker::PortfolioRow {
         account: dax.account.clone(),
         con_id,
-        quantity,
-        market_price,
-        market_value: quantity * market_price * 5.0,
-        average_cost,
-        unrealized_pnl: 0.0,
+        quantity: crate::pricing::dec(quantity).unwrap(),
+        market_price: crate::pricing::dec(market_price),
+        market_value: crate::pricing::dec(quantity * market_price * 5.0),
+        average_cost: crate::pricing::dec(average_cost),
+        unrealized_pnl: Some(d("0.0")),
     };
-    app.tws_sender.send(TwsEvent::Portfolio(portfolio(21, -1.0, 90.0, 1002.3))).unwrap();
-    app.tws_sender.send(TwsEvent::Portfolio(portfolio(22, 1.0, 48.0, 685.7))).unwrap();
+    app.engine.event_sender.send(TwsEvent::Portfolio(portfolio(21, -1.0, 90.0, 1002.3))).unwrap();
+    app.engine.event_sender.send(TwsEvent::Portfolio(portfolio(22, 1.0, 48.0, 685.7))).unwrap();
     app.poll_tws();
     // Closing costs 90 - 48 = 42 per unit: (63.32 - 42) x 1 x 5 = 106.60, shown in euros.
     let row = app.trade_row_views().into_iter().next().unwrap();
@@ -91,8 +91,8 @@ fn a_trade_without_live_quotes_is_valued_at_the_tws_portfolio_prices_and_says_so
     assert!(row.value_note.is_some());
 
     // Live quotes arrive: they are shown instead, and the note goes.
-    app.chains.contracts.push(quoted_option(21, "P", 24700.0, 89.0, 91.0, -0.3));
-    app.chains.contracts.push(quoted_option(22, "P", 24100.0, 47.0, 49.0, -0.1));
+    app.engine.chains.contracts.push(quoted_option(21, "P", 24700.0, 89.0, 91.0, -0.3));
+    app.engine.chains.contracts.push(quoted_option(22, "P", 24100.0, 47.0, 49.0, -0.1));
     let row = app.trade_row_views().into_iter().next().unwrap();
     assert_eq!((row.bid.as_str(), row.ask.as_str(), row.value_note.is_some()), ("40.00", "44.00", false));
 }
@@ -104,11 +104,11 @@ fn a_leg_con_id_stored_as_zero_is_fixed_from_its_own_execution_or_the_chain() {
     trade.order_id = 10;
     trade.short_put = Some(StoredLeg { con_id: 0, strike: "6650".into() });
     trade.long_put = Some(StoredLeg { con_id: 0, strike: "6640".into() });
-    app.trades_stored.push(trade);
-    app.exec_history.push(StoredExecution { strike: 6650.0, ..opening_execution(11, "SLD", 1.00) });
-    app.chains.contracts.push(quoted_option(12, "P", 6640.0, 0.70, 0.80, -0.11));
-    app.refresh_trades(Instant::now(), true);
-    let trade = &app.trades_stored[0];
+    app.engine.trades_stored.push(trade);
+    app.engine.exec_history.push(StoredExecution { strike: d("6650.0"), ..opening_execution(11, "SLD", 1.00) });
+    app.engine.chains.contracts.push(quoted_option(12, "P", 6640.0, 0.70, 0.80, -0.11));
+    app.engine.refresh_trades(Instant::now(), true);
+    let trade = &app.engine.trades_stored[0];
     assert_eq!((trade.short_put.as_ref().unwrap().con_id, trade.long_put.as_ref().unwrap().con_id), (11, 12));
 }
 
@@ -116,9 +116,9 @@ fn a_leg_con_id_stored_as_zero_is_fixed_from_its_own_execution_or_the_chain() {
 fn a_row_of_the_trade_list_knows_its_stored_trade_so_a_click_can_select_it_for_closing() {
     let (mut app, _commands) = connected_app();
     let open = |strikes: &str, status: &str| StoredTrade { strikes: strikes.into(), status: status.into(), ..stored_put_spread() };
-    app.trades_stored = vec![open("7000/6990 P", "Open"), open("7100/7090 P", "Expired"), open("7200/7190 P", "Open")];
+    app.engine.trades_stored = vec![open("7000/6990 P", "Open"), open("7100/7090 P", "Expired"), open("7200/7190 P", "Open")];
     assert_eq!(app.ui_state.trade_filter, "Open", "the list starts with the open trades");
-    assert_eq!(app.trade_filter_counts(), (2, 1), "the choices name how many trades they show");
+    assert_eq!(app.engine.trade_filter_counts(), (2, 1), "the choices name how many trades they show");
     // Newest first; the index is the position in the stored list, whatever the filter hides.
     app.ui_state.trade_filter = "All".into();
     let all: Vec<(usize, String)> = app.trade_row_views().iter().map(|r| (r.index, r.strikes.clone())).collect();
@@ -141,7 +141,7 @@ fn a_row_of_the_trade_list_knows_its_stored_trade_so_a_click_can_select_it_for_c
 fn a_closed_trade_cannot_be_selected_and_a_trade_that_closes_is_no_longer_selected() {
     let (mut app, _commands) = connected_app();
     let trade = |strikes: &str, status: &str| StoredTrade { strikes: strikes.into(), status: status.into(), ..stored_put_spread() };
-    app.trades_stored = vec![trade("7000/6990 P", "Open"), trade("7100/7090 P", "Closed")];
+    app.engine.trades_stored = vec![trade("7000/6990 P", "Open"), trade("7100/7090 P", "Closed")];
     let click = |row: usize| crate::widgets::RowClicks { clicked: Some(row), double_clicked: None };
     app.apply_trade_clicks(click(1));
     assert_eq!((app.ui_state.selected_trade.as_deref(), app.selected_open_index()), (None, None), "a click on a closed trade selects nothing");
@@ -152,31 +152,35 @@ fn a_closed_trade_cannot_be_selected_and_a_trade_that_closes_is_no_longer_select
     app.apply_trade_clicks(crate::widgets::RowClicks { clicked: None, double_clicked: Some(1) });
     assert_eq!(app.selected_open_index(), Some(0));
     // The list moves (a trade comes in front): the selection stays with its trade.
-    app.trades_stored.insert(0, trade("6900/6890 P", "Open"));
+    app.engine.trades_stored.insert(0, trade("6900/6890 P", "Open"));
     assert_eq!(app.selected_open_index(), Some(1));
     // The selected trade closes: nothing is selected any more, so no buttons are offered for it.
-    app.trades_stored[1].status = "Closed".into();
+    app.engine.trades_stored[1].status = "Closed".into();
     assert_eq!(app.selected_open_index(), None);
 }
 
 #[test]
 fn a_notification_email_that_cannot_be_sent_says_why_in_the_log_and_on_the_settings_page() {
     let (mut app, _commands) = connected_app();
-    app.settings.smtp_host = "securesmtp.example.de".into();
-    app.settings.smtp_username = "me@example.de".into();
+    app.engine.settings.smtp_host = "securesmtp.example.de".into();
+    app.engine.settings.smtp_username = "me@example.de".into();
     // No recipient: not silent.
-    app.settings.notification_email = String::new();
-    app.notify_trade_event("sample", "hello", true, false);
+    app.engine.settings.notification_email = String::new();
+    app.engine.notify_trade_event("sample", "hello", true, false);
     app.poll_tws();
-    assert!(app.log_lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: sample\"): no recipient address")), "{:?}", app.log_lines);
+    assert!(
+        app.engine.log_book.lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: sample\"): no recipient address")),
+        "{:?}",
+        app.engine.log_book.lines
+    );
     assert!(app.ui_state.mail_status.as_deref().is_some_and(|s| s.contains("NOT sent")));
     // Port 465 with STARTTLS on would hang: it is named at once instead.
-    app.settings.notification_email = "you@example.de".into();
-    app.settings.smtp_port = "465".into();
-    app.settings.mail_flags.smtp_use_tls = true;
-    app.notify_trade_event("sample", "hello", true, false);
+    app.engine.settings.notification_email = "you@example.de".into();
+    app.engine.settings.smtp_port = "465".into();
+    app.engine.settings.mail_flags.smtp_use_tls = true;
+    app.engine.notify_trade_event("sample", "hello", true, false);
     app.poll_tws();
-    assert!(app.log_lines.iter().any(|l| l.contains("port 465 uses TLS from the start: switch STARTTLS off")), "{:?}", app.log_lines);
+    assert!(app.engine.log_book.lines.iter().any(|l| l.contains("port 465 uses TLS from the start: switch STARTTLS off")), "{:?}", app.engine.log_book.lines);
     assert!(app.ui_state.mail_status.as_deref().is_some_and(|s| s.contains("switch STARTTLS off")));
 }
 
@@ -184,25 +188,30 @@ fn a_notification_email_that_cannot_be_sent_says_why_in_the_log_and_on_the_setti
 fn a_warning_reason_switched_off_sends_nothing_but_one_switched_on_still_does() {
     let (mut app, _commands) = connected_app();
     // No recipient: every attempt to send leaves a "NOT sent" line, so an attempt can be told from none.
-    app.settings.notification_email = String::new();
+    app.engine.settings.notification_email = String::new();
     let mail = crate::trade_mail::quotes_missing(&["DAX PutSpread 24700/24100 P: no current quote".to_string()]);
-    let attempted = |app: &App| app.log_lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade cannot be valued\")"));
+    let attempted =
+        |app: &App| app.engine.log_book.lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade cannot be valued\")"));
 
-    app.settings.alerts_off = vec![crate::storage::AlertKind::QuotesMissing.key().to_string()];
-    app.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
+    app.engine.settings.alerts_off = vec![crate::storage::AlertKind::QuotesMissing.key().to_string()];
+    app.engine.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
     app.poll_tws();
-    assert!(!attempted(&app), "switched off: no email may be tried: {:?}", app.log_lines);
-    assert!(app.log_lines.iter().any(|l| l.contains("No message sent for \"ALERT: Open trade cannot be valued\"")), "{:?}", app.log_lines);
+    assert!(!attempted(&app), "switched off: no email may be tried: {:?}", app.engine.log_book.lines);
+    assert!(
+        app.engine.log_book.lines.iter().any(|l| l.contains("No message sent for \"ALERT: Open trade cannot be valued\"")),
+        "{:?}",
+        app.engine.log_book.lines
+    );
 
     // Another reason is not touched by it.
-    app.notify_alert(crate::storage::AlertKind::PositionMissing, &crate::trade_mail::position_gone(&["x".to_string()]));
+    app.engine.notify_alert(crate::storage::AlertKind::PositionMissing, &crate::trade_mail::position_gone(&["x".to_string()]));
     app.poll_tws();
-    assert!(app.log_lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade not in the TWS positions\")")));
+    assert!(app.engine.log_book.lines.iter().any(|l| l.contains("Notification email NOT sent (\"TradePilot: ALERT: Open trade not in the TWS positions\")")));
 
-    app.settings.alerts_off.clear();
-    app.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
+    app.engine.settings.alerts_off.clear();
+    app.engine.notify_alert(crate::storage::AlertKind::QuotesMissing, &mail);
     app.poll_tws();
-    assert!(attempted(&app), "switched on again: sent as before: {:?}", app.log_lines);
+    assert!(attempted(&app), "switched on again: sent as before: {:?}", app.engine.log_book.lines);
 }
 
 #[test]
@@ -218,8 +227,8 @@ fn a_euro_trade_is_left_out_of_the_dollar_figures_and_shown_on_a_line_of_its_own
         long_put: Some(StoredLeg { con_id: 816_672_119, strike: "24100".into() }),
         ..stored_put_spread()
     };
-    app.trades_stored = vec![stored_put_spread(), dax];
-    app.refresh_trades(Instant::now(), true);
+    app.engine.trades_stored = vec![stored_put_spread(), dax];
+    app.engine.refresh_trades(Instant::now(), true);
     let figures = app.dashboard_figures();
     // The SPX spread alone: 1.00 x 2 x 100 = $200; the 316.60 EUR of the DAX spread is not added to it.
     assert_eq!(figures.premium_sold, "$200.00");
@@ -245,19 +254,19 @@ fn every_warning_reason_has_its_own_switch_on_the_settings_page() {
 fn a_refusal_fades_after_five_seconds_but_a_newer_status_stays() {
     let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let ctx = egui::Context::default();
-    app.show_notice("Not sent: no trade found".into());
+    app.engine.show_notice("Not sent: no trade found".into());
     app.expire_notice(&ctx);
-    assert_eq!(app.instant.template_status.as_deref(), Some("Not sent: no trade found"), "still shown right away");
-    let now = app.clock.instant();
-    app.instant.template_notice = app.instant.template_notice.take().map(|(text, _)| (text, now));
+    assert_eq!(app.engine.template_status.as_deref(), Some("Not sent: no trade found"), "still shown right away");
+    let now = app.engine.clock.instant();
+    app.engine.template_notice = app.engine.template_notice.take().map(|(text, _)| (text, now));
     app.expire_notice(&ctx);
-    assert_eq!(app.instant.template_status, None, "gone once its time is up");
+    assert_eq!(app.engine.template_status, None, "gone once its time is up");
     // An order status that came in meanwhile is not taken away with it.
-    app.show_notice("Not sent: x".into());
-    app.instant.template_status = Some("#10: Filled".into());
-    app.instant.template_notice = app.instant.template_notice.take().map(|(text, _)| (text, now));
+    app.engine.show_notice("Not sent: x".into());
+    app.engine.template_status = Some("#10: Filled".into());
+    app.engine.template_notice = app.engine.template_notice.take().map(|(text, _)| (text, now));
     app.expire_notice(&ctx);
-    assert_eq!(app.instant.template_status.as_deref(), Some("#10: Filled"));
+    assert_eq!(app.engine.template_status.as_deref(), Some("#10: Filled"));
 }
 
 #[test]
@@ -269,40 +278,40 @@ fn a_stop_that_covers_fewer_contracts_than_the_trade_holds_is_logged_once_and_sh
     )
     .unwrap();
     trade.stop_order_id = Some(141);
-    app.trades_stored = vec![trade];
-    app.exit_coverage.remaining.insert(141, 4.0);
-    app.check_stop_coverage();
-    app.check_stop_coverage();
-    let warnings = app.log_lines.iter().filter(|line| line.contains("covers 4 of 5 contracts")).count();
-    assert_eq!(warnings, 1, "said once, not every second: {:?}", app.log_lines);
+    app.engine.trades_stored = vec![trade];
+    app.engine.exit_coverage.remaining.insert(141, Decimal::from(4));
+    app.engine.check_stop_coverage();
+    app.engine.check_stop_coverage();
+    let warnings = app.engine.log_book.lines.iter().filter(|line| line.contains("covers 4 of 5 contracts")).count();
+    assert_eq!(warnings, 1, "said once, not every second: {:?}", app.engine.log_book.lines);
     let views = app.trade_row_views();
     assert!(views.first().and_then(|view| view.stop_note.as_deref()).is_some_and(|note| note.contains('4') && note.contains('5')));
     // The stop is changed to cover everything: the warning is forgotten, a later gap is said again.
-    app.exit_coverage.remaining.insert(141, 5.0);
-    app.check_stop_coverage();
+    app.engine.exit_coverage.remaining.insert(141, Decimal::from(5));
+    app.engine.check_stop_coverage();
     assert!(app.trade_row_views().first().is_some_and(|view| view.stop_note.is_none()));
-    app.exit_coverage.remaining.insert(141, 3.0);
-    app.check_stop_coverage();
-    assert_eq!(app.log_lines.iter().filter(|line| line.contains("covers 3 of 5 contracts")).count(), 1);
+    app.engine.exit_coverage.remaining.insert(141, Decimal::from(3));
+    app.engine.check_stop_coverage();
+    assert_eq!(app.engine.log_book.lines.iter().filter(|line| line.contains("covers 3 of 5 contracts")).count(), 1);
 }
 
 #[test]
 fn the_trades_of_the_day_are_exported_once_after_the_close_and_only_when_it_is_switched_on() {
     let (mut app, _commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
     let after_close = chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(17, 0, 0).unwrap();
-    app.clock = Box::new(crate::clock::TestClock::at_new_york(after_close));
-    app.daily_csv_tick();
-    assert_eq!(app.csv_exported_day, None, "switched off: nothing is done");
-    app.settings.daily_csv_export = true;
-    app.clock = Box::new(crate::clock::TestClock::at_new_york(chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(11, 0, 0).unwrap()));
-    app.daily_csv_tick();
-    assert_eq!(app.csv_exported_day, None, "the market is open: not yet");
-    app.clock = Box::new(crate::clock::TestClock::at_new_york(after_close));
-    app.daily_csv_tick();
-    let day = app.csv_exported_day.clone();
+    app.engine.clock = Box::new(crate::clock::TestClock::at_new_york(after_close));
+    app.engine.daily_csv_tick();
+    assert_eq!(app.engine.csv_exported_day, None, "switched off: nothing is done");
+    app.engine.settings.daily_csv_export = true;
+    app.engine.clock = Box::new(crate::clock::TestClock::at_new_york(chrono::NaiveDate::from_ymd_opt(2026, 11, 16).unwrap().and_hms_opt(11, 0, 0).unwrap()));
+    app.engine.daily_csv_tick();
+    assert_eq!(app.engine.csv_exported_day, None, "the market is open: not yet");
+    app.engine.clock = Box::new(crate::clock::TestClock::at_new_york(after_close));
+    app.engine.daily_csv_tick();
+    let day = app.engine.csv_exported_day.clone();
     assert!(day.is_some(), "after the close it is done");
-    app.daily_csv_tick();
-    assert_eq!(app.csv_exported_day, day, "once a day");
+    app.engine.daily_csv_tick();
+    assert_eq!(app.engine.csv_exported_day, day, "once a day");
 }
 
 #[test]
@@ -314,8 +323,8 @@ fn the_csv_names_the_strategy_of_each_trade() {
     )
     .unwrap();
     trade.strategy = "BPS".to_string();
-    app.trade_log = vec![trade];
-    let csv = app.csv_of(app.trade_log.iter().collect());
+    app.engine.trade_log = vec![trade];
+    let csv = app.engine.csv_of(app.engine.trade_log.iter().collect());
     let mut lines = csv.lines();
     assert!(lines.next().is_some_and(|header| header.contains("Trade,Strategy,Strikes")), "{csv}");
     assert!(lines.next().is_some_and(|row| row.contains("PutSpread,BPS,7235/7225 P")), "{csv}");
@@ -324,17 +333,17 @@ fn the_csv_names_the_strategy_of_each_trade() {
 #[test]
 fn enter_trade_without_a_found_trade_says_why_none_was_found() {
     let (mut app, commands) = app_with_a_chain_and_a_template(&schedule_expiry(), 0);
-    for underlying in &mut app.chains.underlyings {
+    for underlying in &mut app.engine.chains.underlyings {
         underlying.price = None;
     }
-    app.session.account_is_paper = Some(true);
+    app.engine.session.account_is_paper = Some(true);
     app.instant.template_id = Some(4);
     app.instant.template_qty = "1".into();
     app.instant.account = "DU1234567".into();
     app.enter_template_trade();
-    let status = app.instant.template_status.clone().unwrap_or_default();
+    let status = app.engine.template_status.clone().unwrap_or_default();
     assert!(status.contains("no trade found - SPX: no price from TWS yet"), "{status}");
-    assert!(app.template.pending.is_none());
+    assert!(app.engine.template_pending.is_none());
     assert_eq!(placed_quantities(&drain(&commands)), Vec::<f64>::new());
 }
 
@@ -371,56 +380,92 @@ fn the_strike_list_opens_at_the_strike_nearest_the_price() {
 
     // The price comes from Live Data while no option chain is loaded.
     let (mut app, _commands) = connected_app();
-    app.request_live_data_once();
+    app.engine.request_live_data_once();
     let spx = quote(&app, "SPX").req_id;
-    app.tws_sender.send(TwsEvent::TickPrice { ticker_id: spx, tick_type: TICK_LAST, price: 7531.97 }).unwrap();
+    app.engine.event_sender.send(TwsEvent::TickPrice { ticker_id: spx, tick_type: TICK_LAST, price: 7531.97 }).unwrap();
     app.poll_tws();
-    assert_eq!(app.underlying_price("SPX"), Some(7531.97));
+    assert_eq!(app.engine.underlying_price("SPX"), Some(7531.97));
 }
 
 #[test]
 fn a_filled_instant_option_order_becomes_a_trade_on_the_dashboard() {
     let (mut app, _commands) = app_with_a_sent_instant_option("SELL", "P");
     // Not yet filled, or only partly: nothing is recorded.
-    app.tws_sender.send(order_status(30, "Submitted", 0.0, 2.0)).unwrap();
-    app.tws_sender.send(order_status(30, "Filled", 1.0, 1.0)).unwrap();
+    app.engine.event_sender.send(order_status(30, "Submitted", 0.0, 2.0)).unwrap();
+    app.engine.event_sender.send(order_status(30, "Filled", 1.0, 1.0)).unwrap();
     app.poll_tws();
-    assert_eq!(app.trades_stored.len(), 0);
-    app.tws_sender.send(TwsEvent::OrderStatus { order_id: 30, status: "Filled".into(), filled: 2.0, remaining: 0.0, avg_fill_price: 1.45 }).unwrap();
+    assert_eq!(app.engine.trades_stored.len(), 0);
+    app.engine
+        .event_sender
+        .send(TwsEvent::OrderStatus {
+            order_id: 30,
+            status: "Filled".into(),
+            filled: Decimal::from(2),
+            remaining: Decimal::from(0),
+            avg_fill_price: Some(d("1.45")),
+        })
+        .unwrap();
     app.poll_tws();
-    assert_eq!(app.trades_stored.len(), 1);
-    let trade = &app.trades_stored[0];
+    assert_eq!(app.engine.trades_stored.len(), 1);
+    let trade = &app.engine.trades_stored[0];
     assert_eq!((trade.trade_type.as_str(), trade.strikes.as_str(), trade.qty, trade.expiry.as_str()), ("ShortPut", "7400 P", 2, expiry(-3).as_str()));
     assert_eq!((trade.price_open, trade.multiplier), (Decimal::new(145, 2), 100), "a sold option is a credit trade");
     assert!(trade.short_put.is_some() && trade.long_put.is_none());
-    assert_eq!(app.trades_today.len(), 1, "it is on the Dashboard");
-    assert!(app.log_lines.iter().any(|l| l.contains("Trade opened: SPX ShortPut 7400 P x2 @ 1.45 (instant order 30)")));
+    assert_eq!(app.engine.trades_today.len(), 1, "it is on the Dashboard");
+    assert!(app.engine.log_book.lines.iter().any(|l| l.contains("Trade opened: SPX ShortPut 7400 P x2 @ 1.45 (instant order 30)")));
     // The same report again records nothing a second time.
-    app.tws_sender.send(TwsEvent::OrderStatus { order_id: 30, status: "Filled".into(), filled: 2.0, remaining: 0.0, avg_fill_price: 1.45 }).unwrap();
+    app.engine
+        .event_sender
+        .send(TwsEvent::OrderStatus {
+            order_id: 30,
+            status: "Filled".into(),
+            filled: Decimal::from(2),
+            remaining: Decimal::from(0),
+            avg_fill_price: Some(d("1.45")),
+        })
+        .unwrap();
     app.poll_tws();
-    assert_eq!(app.trades_stored.len(), 1);
+    assert_eq!(app.engine.trades_stored.len(), 1);
 }
 
 #[test]
 fn a_bought_instant_option_is_a_debit_trade_and_a_buy_that_closes_a_short_is_not_a_new_trade() {
     let (mut app, _commands) = app_with_a_sent_instant_option("BUY", "C");
-    app.tws_sender.send(TwsEvent::OrderStatus { order_id: 30, status: "Filled".into(), filled: 2.0, remaining: 0.0, avg_fill_price: 0.80 }).unwrap();
+    app.engine
+        .event_sender
+        .send(TwsEvent::OrderStatus {
+            order_id: 30,
+            status: "Filled".into(),
+            filled: Decimal::from(2),
+            remaining: Decimal::from(0),
+            avg_fill_price: Some(d("0.80")),
+        })
+        .unwrap();
     app.poll_tws();
-    let trade = &app.trades_stored[0];
+    let trade = &app.engine.trades_stored[0];
     assert_eq!((trade.trade_type.as_str(), trade.price_open), ("LongCall", Decimal::new(-80, 2)), "a bought option is a debit trade");
     assert!(trade.long_call.is_some());
     // Buying back an option of an open short trade is a closing order.
     let (mut app, _commands) = app_with_a_sent_instant_option("BUY", "P");
-    app.trades_stored.push(StoredTrade {
+    app.engine.trades_stored.push(StoredTrade {
         account: "DU1234567".into(),
         expiry: expiry(-3),
         short_put: Some(StoredLeg { con_id: 1, strike: "7400".into() }),
         ..stored_put_spread()
     });
-    app.tws_sender.send(TwsEvent::OrderStatus { order_id: 30, status: "Filled".into(), filled: 2.0, remaining: 0.0, avg_fill_price: 0.40 }).unwrap();
+    app.engine
+        .event_sender
+        .send(TwsEvent::OrderStatus {
+            order_id: 30,
+            status: "Filled".into(),
+            filled: Decimal::from(2),
+            remaining: Decimal::from(0),
+            avg_fill_price: Some(d("0.40")),
+        })
+        .unwrap();
     app.poll_tws();
-    assert_eq!(app.trades_stored.len(), 1, "no new trade");
-    assert!(app.log_lines.iter().any(|l| l.contains("closes an open short option")));
+    assert_eq!(app.engine.trades_stored.len(), 1, "no new trade");
+    assert!(app.engine.log_book.lines.iter().any(|l| l.contains("closes an open short option")));
 }
 
 #[test]
@@ -439,8 +484,8 @@ fn instant_orders_that_are_no_single_options_are_not_recorded() {
 #[test]
 fn a_limit_price_with_a_decimal_comma_is_accepted_and_a_rejection_is_shown() {
     let (mut app, commands) = connected_app();
-    app.session.account_is_paper = Some(true);
-    app.next_order_id = Some(1);
+    app.engine.session.account_is_paper = Some(true);
+    app.engine.next_order_id = Some(1);
     app.instant.sec_type = "OPT".into();
     app.instant.expiry = expiry(-3);
     app.instant.strike = "7400".into();
@@ -494,8 +539,8 @@ fn instant_order_fetch_goes_from_contract_lookup_to_expiries_and_strikes() {
     let mut index = spx_option(lookup.0, 416_904, "", 0.0, "");
     index.sec_type = "IND".into();
     index.trading_class = String::new();
-    app.tws_sender.send(TwsEvent::ContractDetails(index)).unwrap();
-    app.tws_sender.send(TwsEvent::ContractDetailsEnd { req_id: lookup.0 }).unwrap();
+    app.engine.event_sender.send(TwsEvent::ContractDetails(index)).unwrap();
+    app.engine.event_sender.send(TwsEvent::ContractDetailsEnd { req_id: lookup.0 }).unwrap();
     app.poll_tws();
     let params_id = drain(&commands)
         .into_iter()
@@ -507,7 +552,8 @@ fn instant_order_fetch_goes_from_contract_lookup_to_expiries_and_strikes() {
             _ => None,
         })
         .expect("option params requested with the resolved conId");
-    app.tws_sender
+    app.engine
+        .event_sender
         .send(TwsEvent::OptionParams {
             req_id: params_id,
             exchange: "SMART".into(),
@@ -518,7 +564,7 @@ fn instant_order_fetch_goes_from_contract_lookup_to_expiries_and_strikes() {
             strikes: vec![7500.0, 7495.0],
         })
         .unwrap();
-    app.tws_sender.send(TwsEvent::OptionParamsEnd { req_id: params_id }).unwrap();
+    app.engine.event_sender.send(TwsEvent::OptionParamsEnd { req_id: params_id }).unwrap();
     app.poll_tws();
     assert_eq!(app.instant.params.expirations, [expiry(-3), expiry(0)]);
     assert_eq!(app.instant.params.strikes, [7495.0, 7500.0]);
@@ -535,7 +581,10 @@ fn a_failed_instant_order_lookup_shows_the_tws_reason() {
             _ => None,
         })
         .unwrap();
-    app.tws_sender.send(TwsEvent::RequestError { req_id, code: 200, message: "No security definition has been found for the request".into() }).unwrap();
+    app.engine
+        .event_sender
+        .send(TwsEvent::RequestError { req_id, code: 200, message: "No security definition has been found for the request".into() })
+        .unwrap();
     app.poll_tws();
     assert_eq!(app.option_lookup_text(&LookupFor::InstantOrder), "TWS 200: No security definition has been found for the request");
     assert!(!app.instant.params.is_running());
@@ -552,13 +601,13 @@ fn answer_spx_expiry_lookup(app: &mut App, commands: &mpsc::Receiver<TwsCommand>
         .expect("the contract id of SPX is looked up");
     let mut index = spx_option(resolve, 416_904, "", 0.0, "");
     index.sec_type = "IND".into();
-    app.tws_sender.send(TwsEvent::ContractDetails(index)).unwrap();
+    app.engine.event_sender.send(TwsEvent::ContractDetails(index)).unwrap();
     app.poll_tws();
     let params_id = drain(commands)
         .into_iter()
         .find_map(|c| if let TwsCommand::RequestOptionParams { req_id, underlying_con_id: 416_904, .. } = c { Some(req_id) } else { None })
         .expect("the expiries are asked for");
-    let tws = app.tws_sender.clone();
+    let tws = app.engine.event_sender.clone();
     tws.send(TwsEvent::OptionParams {
         req_id: params_id,
         exchange: "CBOE".into(),
@@ -576,8 +625,8 @@ fn answer_spx_expiry_lookup(app: &mut App, commands: &mpsc::Receiver<TwsCommand>
 #[test]
 fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     let (mut app, commands) = connected_app();
-    app.start_option_chains();
-    app.start_option_chains();
+    app.engine.start_option_chains();
+    app.engine.start_option_chains();
     let sent = drain(&commands);
     let underlying: Vec<(i32, IbContract)> = sent
         .iter()
@@ -591,12 +640,12 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     assert_eq!((spx.symbol.as_str(), spx.sec_type.as_str(), spx.exchange.as_str()), ("SPX", "IND", "CBOE"));
 
     // First price -> the expiries of SPX are looked up (its contract id, then the expiries), and the nearest one is loaded.
-    app.tws_sender.send(TwsEvent::TickPrice { ticker_id: *spx_id, tick_type: TICK_LAST, price: 6700.0 }).unwrap();
+    app.engine.event_sender.send(TwsEvent::TickPrice { ticker_id: *spx_id, tick_type: TICK_LAST, price: 6700.0 }).unwrap();
     app.poll_tws();
     let today = test_today();
     let expiry = today.format("%Y%m%d").to_string();
     answer_spx_expiry_lookup(&mut app, &commands, &[expiry.clone(), (today + chrono::Duration::days(400)).format("%Y%m%d").to_string()]);
-    let tws = app.tws_sender.clone();
+    let tws = app.engine.event_sender.clone();
     let lookups: Vec<(i32, IbContract)> = drain(&commands)
         .into_iter()
         .filter_map(|c| match c {
@@ -620,8 +669,8 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     tws.send(TwsEvent::ContractDetails(monthly)).unwrap();
     tws.send(TwsEvent::ContractDetailsEnd { req_id: *lookup_id }).unwrap();
     app.poll_tws();
-    assert_eq!(app.chains.contracts.len(), 2);
-    assert_eq!(app.chains.pending_lookups, [] as [(i32, std::string::String, std::string::String); 0]);
+    assert_eq!(app.engine.chains.contracts.len(), 2);
+    assert_eq!(app.engine.chains.pending_lookups, [] as [(i32, std::string::String, std::string::String); 0]);
 
     app.manage_chain_subscriptions(Instant::now(), true);
     let subscribed: Vec<(i32, IbContract)> = drain(&commands)
@@ -634,13 +683,13 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
     assert_eq!(subscribed.len(), 1, "only the 6600 put lies inside 6480..6720");
     let (option_id, option) = &subscribed[0];
     assert_eq!((option.con_id, option.exchange.as_str(), option.right.as_str()), (11, "SMART", "P"));
-    assert_eq!(app.chains.subscribed_count(), 1);
+    assert_eq!(app.engine.chains.subscribed_count(), 1);
 
     tws.send(TwsEvent::TickPrice { ticker_id: *option_id, tick_type: TICK_BID, price: 1.2 }).unwrap();
     tws.send(TwsEvent::TickPrice { ticker_id: *option_id, tick_type: TICK_ASK, price: 1.4 }).unwrap();
     tws.send(TwsEvent::OptionDelta { ticker_id: *option_id, tick_type: 13, delta: Some(-0.07), implied_vol: None }).unwrap();
     app.poll_tws();
-    let put = app.chains.contracts.iter().find(|c| c.con_id == 11).unwrap();
+    let put = app.engine.chains.contracts.iter().find(|c| c.con_id == 11).unwrap();
     assert_eq!((put.bid, put.ask, put.delta), (Some(1.2), Some(1.4), Some(-0.07)));
 
     // The underlying rallies 200 points: the 6600 put leaves the window and is cancelled.
@@ -655,10 +704,10 @@ fn option_chain_runs_from_underlying_price_to_live_option_quotes() {
         })
         .collect();
     assert_eq!(cancelled, [*option_id]);
-    assert_eq!(app.chains.subscribed_count(), 0);
+    assert_eq!(app.engine.chains.subscribed_count(), 0);
 
     // A disconnect forgets the whole chain.
     tws.send(TwsEvent::Disconnected("gone".into())).unwrap();
     app.poll_tws();
-    assert!(!app.chains.is_started() && app.chains.contracts.is_empty());
+    assert!(!app.engine.chains.is_started() && app.engine.chains.contracts.is_empty());
 }

@@ -35,6 +35,7 @@ mod schedule_export;
 mod schedule_form;
 mod schedule_run;
 mod secrets;
+mod setting_numbers;
 mod settings_help;
 mod single_instance;
 mod storage;

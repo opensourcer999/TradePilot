@@ -71,8 +71,8 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Convert 0 DTE Stops to Short",
         de: "0-DTE-Stops in Short umwandeln",
-        text_en: "On the day a trade expires, from this time on, its stop buys back only the shorts and no longer sells the longs. Late in the last day a long that is out of the money is worth next to nothing, and a combo order that has to sell it fills worse or not at all; buying back the short alone is the quicker, surer exit. The stop keeps its price. Credit trades with a stop of their own only. Shown and typed in this computer's own time; TradePilot converts it to New York time, the one the stop itself goes by.",
-        text_de: "Am Verfallstag kauft der Stop eines Trades ab dieser Uhrzeit nur noch die Shorts zurück und verkauft die Longs nicht mehr mit. Kurz vor dem Verfall ist ein Long aus dem Geld kaum noch etwas wert, und eine Kombi-Order, die ihn mitverkaufen muss, wird schlechter oder gar nicht ausgeführt. Nur den Short zurückzukaufen ist dann der schnellere und sicherere Ausstieg. Der Stop-Preis bleibt gleich. Gilt nur für Credit-Trades mit eigenem Stop. Angezeigt und eingegeben wird die Zeit dieses Computers; TradePilot rechnet sie in New Yorker Zeit um, nach der sich der Stop selbst richtet.",
+        text_en: "On the day a trade expires, from this time on, its stop buys back only the shorts and no longer sells the longs. Late in the last day a long that is out of the money is worth next to nothing, and a combo order that has to sell it fills worse or not at all; buying back the short alone is the quicker, surer exit. The stop keeps its price. If the shorts alone already cost the stop price or more to buy back (or their ask is not known), the conversion is held back so that the stop does not fire at once; the old stop stays and the log says so. Credit trades with a stop of their own only. Shown and typed in this computer's own time; TradePilot converts it to New York time, the one the stop itself goes by.",
+        text_de: "Am Verfallstag kauft der Stop eines Trades ab dieser Uhrzeit nur noch die Shorts zurück und verkauft die Longs nicht mehr mit. Kurz vor dem Verfall ist ein Long aus dem Geld kaum noch etwas wert, und eine Kombi-Order, die ihn mitverkaufen muss, wird schlechter oder gar nicht ausgeführt. Nur den Short zurückzukaufen ist dann der schnellere und sicherere Ausstieg. Der Stop-Preis bleibt gleich. Kostet der Rückkauf der Shorts allein schon den Stop-Preis oder mehr (oder ist ihr Ask unbekannt), unterbleibt die Umwandlung, damit der Stop nicht sofort auslöst. Der alte Stop bleibt bestehen und das Log meldet es. Gilt nur für Credit-Trades mit eigenem Stop. Angezeigt und eingegeben wird die Zeit dieses Computers; TradePilot rechnet sie in New Yorker Zeit um, nach der sich der Stop selbst richtet.",
     },
     HelpEntry {
         en: "Market Close",
@@ -113,8 +113,8 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Cleanup Interval (days)",
         de: "Bereinigungsintervall (Tage)",
-        text_en: "How many days of log lines are kept by the cleanup above. Anything that is not a whole number from 1 up counts as 90.",
-        text_de: "Wie viele Tage die Bereinigung darüber im Protokoll aufbewahrt. Steht hier keine ganze Zahl ab 1, gelten 90 Tage.",
+        text_en: "How many days of log lines are kept by the cleanup above: a whole number from 1 up, empty means 90. Settings with another value are not saved, and no log file is removed while one is in effect.",
+        text_de: "Wie viele Tage die Bereinigung darüber im Protokoll aufbewahrt: eine ganze Zahl ab 1, leer bedeutet 90. Mit einem anderen Wert lassen sich die Einstellungen nicht speichern, und solange er gilt, wird keine Protokolldatei gelöscht.",
     },
     HelpEntry {
         en: "Grid Font Size",
@@ -241,26 +241,26 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Convert Short Stop to Vertical",
         de: "Short-Stop in Vertical umwandeln",
-        text_en: "A template with the stop type Vertical wants its stop to sell the long with the short. A long without a bid at the fill (or taken out by the conversion below) is left out of the stop. With this switch it is put back once its bid is 0.10 or more again (and above the conversion price below), so that a stop sells what the long is still worth. Every day only before the 0-DTE time.",
-        text_de: "Bei einem Template mit Stop-Typ Vertical soll der Stop den Long zusammen mit dem Short verkaufen. Hatte der Long bei der Ausführung keinen Bid oder hat ihn die Umwandlung darunter entfernt, ist er nicht im Stop enthalten. Mit diesem Schalter wird er wieder aufgenommen, sobald sein Bid mindestens 0,10 beträgt und über dem Umwandlungspreis darunter liegt. So verkauft der Stop mit, was der Long noch wert ist. Das geschieht täglich nur vor der 0-DTE-Uhrzeit.",
+        text_en: "A template with the stop type Vertical wants its stop to sell the long with the short. A long without a bid at the fill (or taken out by the conversion below) is left out of the stop. With this switch it is put back once its bid is 0.10 or more again and at least 0.05 above the conversion price below, so that a stop sells what the long is still worth; the gap keeps a bid moving around that price from converting the stop back and forth. Every day only before the 0-DTE time.",
+        text_de: "Bei einem Template mit Stop-Typ Vertical soll der Stop den Long zusammen mit dem Short verkaufen. Hatte der Long bei der Ausführung keinen Bid oder hat ihn die Umwandlung darunter entfernt, ist er nicht im Stop enthalten. Mit diesem Schalter wird er wieder aufgenommen, sobald sein Bid mindestens 0,10 beträgt und mindestens 0,05 über dem Umwandlungspreis darunter liegt. So verkauft der Stop mit, was der Long noch wert ist. Der Abstand verhindert, dass ein Bid, der um diesen Preis schwankt, den Stop hin und her umwandelt. Das geschieht täglich nur vor der 0-DTE-Uhrzeit.",
     },
     HelpEntry {
         en: "Convert Vertical Stop to Short",
         de: "Vertical-Stop in Short umwandeln",
-        text_en: "A long the stop has to sell whose bid has fallen to the price below (or that has no bid at all) is taken out of the stop: it brings next to nothing, and a combo order that has to sell it can fill late or badly just when it has to be quick. The stop then buys back the short alone, at the same price.",
-        text_de: "Fällt der Bid eines Longs, den der Stop verkaufen müsste, auf den Preis darunter (oder hat er gar keinen Bid mehr), nimmt TradePilot ihn aus dem Stop. Er bringt ohnehin kaum noch etwas, und eine Kombi-Order, die ihn mitverkaufen muss, wird womöglich gerade dann spät oder schlecht ausgeführt, wenn es schnell gehen muss. Der Stop kauft danach nur noch den Short zurück, zum selben Preis.",
+        text_en: "A long the stop has to sell whose bid has fallen to the price below (or that has no bid at all) is taken out of the stop: it brings next to nothing, and a combo order that has to sell it can fill late or badly just when it has to be quick. The stop then buys back the short alone, at the same price. The short alone costs more than the spread: if it already costs the stop price or more (or its ask is not known), the conversion is held back, the old stop stays and the log says so.",
+        text_de: "Fällt der Bid eines Longs, den der Stop verkaufen müsste, auf den Preis darunter (oder hat er gar keinen Bid mehr), nimmt TradePilot ihn aus dem Stop. Er bringt ohnehin kaum noch etwas, und eine Kombi-Order, die ihn mitverkaufen muss, wird womöglich gerade dann spät oder schlecht ausgeführt, wenn es schnell gehen muss. Der Stop kauft danach nur noch den Short zurück, zum selben Preis. Der Short allein kostet mehr als der Spread: Kostet er schon den Stop-Preis oder mehr (oder ist sein Ask unbekannt), unterbleibt die Umwandlung, der alte Stop bleibt bestehen und das Log meldet es.",
     },
     HelpEntry {
         en: "Convert Vertical to Short bid price",
         de: "Bid-Preis für Vertical-zu-Short",
-        text_en: "The bid of the long at or below which the conversion above takes it out of the stop, e.g. 0.05.",
-        text_de: "Ab diesem Bid des Longs (oder darunter) nimmt die Umwandlung darüber ihn aus dem Stop, zum Beispiel 0,05.",
+        text_en: "The bid of the long at or below which the conversion above takes it out of the stop, e.g. 0.05. A number of 0 or more; anything else shows the field in red, the log warns and no stop is converted.",
+        text_de: "Ab diesem Bid des Longs (oder darunter) nimmt die Umwandlung darüber ihn aus dem Stop, zum Beispiel 0,05. Erlaubt ist eine Zahl ab 0. Bei jeder anderen Eingabe wird das Feld rot, das Log warnt und kein Stop wird umgewandelt.",
     },
     HelpEntry {
         en: "Target Profit",
         de: "Zielgewinn",
-        text_en: "When today's profit (open trades at their current value plus closed ones) stays above this amount for the delay, the entries still waiting today are cancelled and you get a message: a good day is not given back by new trades. The open trades are not closed; they keep their stops and targets. Set it to 0 to switch it off.",
-        text_de: "Liegt der heutige Gewinn (offene Trades zum aktuellen Wert plus geschlossene) für die eingestellte Verzögerung über diesem Betrag, werden alle heute noch ausstehenden Einstiege storniert, und du erhältst eine Nachricht. So verspielst du einen guten Tag nicht mit neuen Trades. Offene Trades werden dabei nicht geschlossen, sie behalten ihre Stops und Ziele. 0 schaltet die Funktion aus.",
+        text_en: "When today's profit (open trades at their current value plus closed ones) stays above this amount for the delay, the entries still waiting today are cancelled and you get a message: a good day is not given back by new trades. The open trades are not closed; they keep their stops and targets. 0 or empty switches it off.",
+        text_de: "Liegt der heutige Gewinn (offene Trades zum aktuellen Wert plus geschlossene) für die eingestellte Verzögerung über diesem Betrag, werden alle heute noch ausstehenden Einstiege storniert, und du erhältst eine Nachricht. So verspielst du einen guten Tag nicht mit neuen Trades. Offene Trades werden dabei nicht geschlossen, sie behalten ihre Stops und Ziele. 0 oder leer schaltet die Funktion aus.",
     },
     HelpEntry {
         en: "Delay Seconds",
@@ -275,12 +275,6 @@ pub static HELP: &[HelpEntry] = &[
         text_de: "Ein Zeitplan kann die Positionsgröße als Prozentsatz des Kontowerts festlegen. Steht hier ein Betrag, rechnet TradePilot für diese Berechnung mit ihm statt mit dem von der TWS gemeldeten Kontowert. Das ist nützlich, wenn du nur mit einem Teil eines größeren Kontos handeln oder die Positionsgröße unabhängig von Schwankungen des Kontowerts halten möchtest. 0 oder leer: den von der TWS gemeldeten Wert verwenden.",
     },
     // Market Data
-    HelpEntry {
-        en: "Estimate SPX Extended Hours",
-        de: "SPX außerbörsliche Zeiten schätzen",
-        text_en: "SPX is an index: outside the regular session TWS sends no price for it. SPY follows it closely and trades before the open and after the close. With this switch the top bar shows SPX estimated as the SPY price times the ratio of the two (taken while both are live, else from the last closes), marked as an estimate. It is shown only and never used for an order or a condition.",
-        text_de: "SPX ist ein Index, für den die TWS außerhalb der regulären Handelszeit keinen Kurs liefert. SPY bildet SPX sehr genau nach und wird auch vor- und nachbörslich gehandelt. Mit diesem Schalter zeigt die Kopfleiste einen geschätzten SPX-Wert: den SPY-Kurs mal dem Verhältnis beider Werte, ermittelt während der Handelszeit oder sonst aus den letzten Schlusskursen. Die Schätzung ist gekennzeichnet, dient nur zur Anzeige und wird nie für Orders oder Bedingungen verwendet.",
-    },
     HelpEntry {
         en: "Price Symbol",
         de: "Preis-Symbol",
@@ -429,14 +423,14 @@ pub static HELP: &[HelpEntry] = &[
     HelpEntry {
         en: "Max. open contracts per symbol",
         de: "Max. offene Kontrakte je Symbol",
-        text_en: "A new position is refused when the contracts (or combos) of its symbol that are open, together with the new ones, would be more than this. It keeps a mistake, a schedule that runs too often or a trigger that fires again and again from piling up a position far bigger than intended. Positions are counted from the open trades of TradePilot. 0 or empty = no limit.",
-        text_de: "Eine neue Position wird abgelehnt, wenn die offenen Kontrakte (oder Kombis) ihres Symbols zusammen mit den neuen mehr als diese Zahl wären. So kann ein Fehler, ein zu oft laufender Zeitplan oder ein immer wieder auslösender Trigger keine Position aufbauen, die viel größer ist als gewollt. Gezählt werden die offenen Trades von TradePilot. 0 oder leer bedeutet: keine Grenze.",
+        text_en: "A new position is refused when the contracts (or combos) of its symbol that are open, together with the new ones, would be more than this. It keeps a mistake, a schedule that runs too often or a trigger that fires again and again from piling up a position far bigger than intended. Counted are the open trades of TradePilot and its opening orders that are still working. 0 or empty = no limit.",
+        text_de: "Eine neue Position wird abgelehnt, wenn die offenen Kontrakte (oder Kombis) ihres Symbols zusammen mit den neuen mehr als diese Zahl wären. So kann ein Fehler, ein zu oft laufender Zeitplan oder ein immer wieder auslösender Trigger keine Position aufbauen, die viel größer ist als gewollt. Gezählt werden die offenen Trades von TradePilot und seine Einstiegs-Orders, die noch laufen. 0 oder leer bedeutet: keine Grenze.",
     },
     HelpEntry {
         en: "Daily loss limit ($)",
         de: "Tagesverlust-Grenze ($)",
-        text_en: "Once today's result (the closed trades plus the open ones at their current value) has lost this amount, no new position is opened for the rest of the New York day, even if the loss gets smaller again. Open trades are not closed by it: they keep their stops and targets. 0 or empty = no limit.",
-        text_de: "Hat das heutige Ergebnis (geschlossene Trades plus offene zum aktuellen Wert) diesen Betrag verloren, eröffnet TradePilot für den Rest des New Yorker Handelstags keine neue Position mehr, auch wenn sich der Verlust wieder verringert. Offene Trades werden dadurch nicht geschlossen, sie behalten ihre Stops und Ziele. 0 oder leer bedeutet: keine Grenze.",
+        text_en: "Once today's result (the closed trades plus the open ones at their current value) has lost this amount, no new position is opened for the rest of the New York day, even if the loss gets smaller again and also after a restart. The amount is in dollars: trades in another currency (DAX in euros) do not count towards it. Open trades are not closed by it: they keep their stops and targets. 0 or empty = no limit.",
+        text_de: "Hat das heutige Ergebnis (geschlossene Trades plus offene zum aktuellen Wert) diesen Betrag verloren, eröffnet TradePilot für den Rest des New Yorker Handelstags keine neue Position mehr, auch wenn sich der Verlust wieder verringert und auch nach einem Neustart. Der Betrag gilt in Dollar: Trades in einer anderen Währung (DAX in Euro) zählen nicht mit. Offene Trades werden dadurch nicht geschlossen, sie behalten ihre Stops und Ziele. 0 oder leer bedeutet: keine Grenze.",
     },
     HelpEntry {
         en: "Max. new orders per minute",

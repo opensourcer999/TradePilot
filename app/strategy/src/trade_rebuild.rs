@@ -14,7 +14,6 @@
 //!
 //! Pure logic on `Decimal` (`coding_guideline.md` sections 2/3), no I/O and no clock.
 
-use crate::pricing::dec;
 use crate::records::{StoredExecution, StoredLeg, StoredTrade};
 use crate::trade_type::TradeType;
 use rust_decimal::prelude::ToPrimitive;
@@ -122,7 +121,7 @@ fn time_parts(time: &str) -> Option<(String, String)> {
 fn merge_legs(execs: &[&StoredExecution]) -> Option<Vec<Leg>> {
     let mut legs: Vec<Leg> = Vec::new();
     for e in execs {
-        let (qty, price, strike) = (dec(e.quantity)?, dec(e.price)?, dec(e.strike)?);
+        let (qty, price, strike) = (e.quantity, e.price, e.strike);
         let sold = e.side == "SLD";
         match legs.iter_mut().find(|l| l.con_id == e.con_id && l.sold == sold && l.strike == strike) {
             Some(leg) => {
@@ -251,7 +250,7 @@ pub(crate) fn opening_trade(order_id: i32, execs: &[&StoredExecution], allow_cus
         opened,
         account: first.account.clone(),
         symbol: first.symbol.clone(),
-        trade_type: kind.map_or_else(|| "Custom".to_string(), |kind| kind.to_string()),
+        trade_type: kind.unwrap_or(TradeType::Custom).to_string(),
         strikes: custom_legs.as_ref().map_or_else(|| strikes_text(&legs), |custom| custom_strikes_text(custom)),
         order_id,
         qty,
@@ -289,7 +288,7 @@ pub(crate) fn opening_trade(order_id: i32, execs: &[&StoredExecution], allow_cus
 
 /// An option that expired worthless: TWS books it at price 0 without an order.
 fn is_expiry_booking(e: &StoredExecution) -> bool {
-    e.sec_type == "OPT" && e.price == 0.0 && e.order_ref.is_empty() && e.order_id == 0
+    e.sec_type == "OPT" && e.price.is_zero() && e.order_ref.is_empty() && e.order_id == 0
 }
 
 fn booked(trade_leg: Option<&StoredLeg>, bookings: &[&StoredExecution]) -> bool {
@@ -367,7 +366,7 @@ fn closing_order(trade: &StoredTrade, execs: &[StoredExecution]) -> Option<(i32,
             execs
                 .iter()
                 .filter(|e| e.order_id == order_id && e.con_id == con_id && e.side == side)
-                .filter_map(|e| dec(e.quantity))
+                .map(|e| e.quantity)
                 .fold(Decimal::ZERO, |sum, qty| sum.checked_add(qty).unwrap_or(sum))
         };
         let complete = legs.iter().all(|(con_id, side, qty)| filled(*con_id, side) >= *qty);
@@ -409,14 +408,9 @@ fn orphan_trades(bookings: &[&StoredExecution], known: &[StoredTrade]) -> Vec<St
         // The spread's long is on the far side of the short: below it for puts, above for calls.
         let far = |s: &StoredExecution, l: &StoredExecution| if put { l.strike < s.strike } else { l.strike > s.strike };
         let mut pairs: Vec<(&StoredExecution, Option<&StoredExecution>)> = Vec::new();
-        shorts.sort_by(|a, b| a.strike.total_cmp(&b.strike));
+        shorts.sort_by_key(|e| e.strike);
         for s in shorts.drain(..) {
-            let nearest = longs
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| far(s, l))
-                .min_by(|(_, a), (_, b)| (a.strike - s.strike).abs().total_cmp(&(b.strike - s.strike).abs()))
-                .map(|(i, _)| i);
+            let nearest = longs.iter().enumerate().filter(|(_, l)| far(s, l)).min_by_key(|(_, l)| (l.strike - s.strike).abs()).map(|(i, _)| i);
             pairs.push((s, nearest.map(|i| longs.remove(i))));
         }
         for (s, l) in pairs {
@@ -439,9 +433,9 @@ fn orphan_from(symbol: &str, expiry: &str, put: bool, legs: &[&StoredExecution])
     let first = legs.first()?;
     let short = legs.iter().find(|b| b.side == "BOT");
     let long = legs.iter().find(|b| b.side == "SLD");
-    let leg = |e: Option<&&StoredExecution>| e.and_then(|e| Some(StoredLeg { con_id: e.con_id, strike: fmt(dec(e.strike)?) }));
+    let leg = |e: Option<&&StoredExecution>| e.map(|e| StoredLeg { con_id: e.con_id, strike: fmt(e.strike) });
     let (short_leg, long_leg) = (leg(short), leg(long));
-    let qty = u32::try_from(dec(first.quantity)?.round().to_i64()?).ok().filter(|q| *q > 0)?;
+    let qty = u32::try_from(first.quantity.round().to_i64()?).ok().filter(|q| *q > 0)?;
     let kind = match (short.is_some(), long.is_some(), put) {
         (true, true, true) => TradeType::PutSpread,
         (true, true, false) => TradeType::CallSpread,
@@ -450,7 +444,7 @@ fn orphan_from(symbol: &str, expiry: &str, put: bool, legs: &[&StoredExecution])
         (false, true, true) => TradeType::LongPut,
         _ => TradeType::LongCall,
     };
-    let parts: Vec<String> = [short, long].into_iter().flatten().filter_map(|e| dec(e.strike)).map(fmt).collect();
+    let parts: Vec<String> = [short, long].into_iter().flatten().map(|e| fmt(e.strike)).collect();
     let (day, _) = time_parts(&format!("{expiry} 00:00:00"))?;
     let (sp, lp, sc, lc) = if put { (short_leg.clone(), long_leg.clone(), None, None) } else { (None, None, short_leg, long_leg) };
     Some(StoredTrade {
@@ -473,7 +467,7 @@ fn orphan_from(symbol: &str, expiry: &str, put: bool, legs: &[&StoredExecution])
         put_ratio: 1,
         call_ratio: 1,
         expiry: expiry.to_string(),
-        status: "Expired".to_string(),
+        status: crate::trade_summary::TradeStatus::Expired.as_str().to_string(),
         price_close: Some(Decimal::ZERO),
         stop_order_id: None,
         profit_order_id: None,
@@ -582,6 +576,7 @@ pub fn rebuild(execs: &[StoredExecution], known: &[StoredTrade]) -> Rebuilt {
 mod tests {
     use super::*;
     use crate::test_days::expiry;
+    use crate::test_support::d;
 
     #[allow(clippy::too_many_arguments)]
     fn exec(id: &str, time: &str, order: i32, reference: &str, con: i32, right: &str, strike: f64, side: &str, qty: f64, price: f64) -> StoredExecution {
@@ -596,10 +591,10 @@ mod tests {
             sec_type: "OPT".into(),
             expiry: expiry(-3),
             right: right.into(),
-            strike,
+            strike: crate::pricing::dec(strike).unwrap(),
             side: side.into(),
-            quantity: qty,
-            price,
+            quantity: crate::pricing::dec(qty).unwrap(),
+            price: crate::pricing::dec(price).unwrap(),
         }
     }
 
@@ -878,7 +873,7 @@ mod tests {
         let entry = vec![exec("a", T, 7, OPEN, 11, "P", 7535.0, "SLD", 1.0, 2.5), far(exec("b", T, 7, OPEN, 12, "P", 7535.0, "BOT", 1.0, 3.5))];
         let known = rebuild(&entry, &[]).new;
         // The near leg expires worthless: TWS books the short back at 0 (BOT).
-        let near_booking = StoredExecution { order_ref: String::new(), order_id: 0, price: 0.0, ..exec("x", T, 0, "", 11, "P", 7535.0, "BOT", 1.0, 0.0) };
+        let near_booking = StoredExecution { order_ref: String::new(), order_id: 0, price: d("0.0"), ..exec("x", T, 0, "", 11, "P", 7535.0, "BOT", 1.0, 0.0) };
         let mut execs = entry.clone();
         execs.push(near_booking.clone());
         assert!(rebuild(&execs, &known).updated.is_empty(), "the far leg is still alive");

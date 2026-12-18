@@ -5,13 +5,17 @@
 //!   it would bring next to nothing and can hold up the fill.
 //! - "Convert 0 DTE Stops to Short": on the day of the expiration, from the time set on, the stop buys back the shorts only.
 //! - "Convert Short Stop to Vertical": a long the template's stop type wants to sell, which was left out because it had no bid (or by the
-//!   conversion above), is put back once its bid is 0.10 or more (and above the price of the conversion to Short) - on any day only
-//!   before the time of the 0-DTE conversion.
+//!   conversion above), is put back once its bid is 0.10 or more and at least 0.05 above the price of the conversion to Short, so that
+//!   a bid moving around that price does not convert the stop back and forth - on any day only before the time of the 0-DTE conversion.
 //!
 //! The stop keeps its price. A conversion cancels the working stop and, once TWS has confirmed that, places the stop on the new legs
-//! (the same path as a stop adjustment, `place_replacement_stop`).
+//! (the same path as a stop adjustment, `place_replacement_stop`). Without the long the stop measures the short alone, which costs
+//! more than the spread: a conversion whose new legs would already cost the stop price or more to close is held back (the old stop
+//! keeps working), and so is one whose cost to close cannot be told from the quotes.
 
+use super::engine::Engine;
 use super::{chain_quote, trade_exit, App, Decimal, Instant, StoredTrade, TimeField};
+use crate::setting_numbers::NumberField;
 use std::time::Duration;
 
 /// A trade whose conversion could not be started is not tried again before this pause.
@@ -33,6 +37,29 @@ pub(super) type StopLeg = (i32, i32, bool);
 
 /// The bid a long needs before "Convert Short Stop to Vertical" puts it back into the stop.
 const BACK_TO_VERTICAL_BID: Decimal = Decimal::from_parts(10, 0, 0, false, 2);
+
+/// How far above the price of "Convert Vertical Stop to Short" a long's bid has to be before it is put back.
+const BACK_TO_VERTICAL_GAP: Decimal = Decimal::from_parts(5, 0, 0, false, 2);
+
+/// What closing `legs` costs now: the shorts bought back at their ask less the longs sold at their bid, each times its ratio. A long
+/// without a bid brings nothing; `None` while a short has no ask or a leg is not quoted. `quote` gives a leg's bid and ask (as in
+/// `converted_legs`).
+pub(super) fn cost_to_close(legs: &[StopLeg], quote: &dyn Fn(i32) -> Option<(Option<Decimal>, Option<Decimal>)>) -> Option<Decimal> {
+    legs.iter().try_fold(Decimal::ZERO, |sum, &(con_id, ratio, long)| {
+        let (bid, ask) = quote(con_id)?;
+        let ratio = Decimal::from(ratio);
+        if long {
+            Some(sum - bid.unwrap_or(Decimal::ZERO) * ratio)
+        } else {
+            Some(sum + ask? * ratio)
+        }
+    })
+}
+
+/// Whether a stop at `stop` placed on legs costing `cost` to close would fire at once: the cost has reached the stop, or it is not known.
+pub(super) fn fires_at_once(cost: Option<Decimal>, stop: Decimal) -> bool {
+    cost.is_none_or(|cost| cost >= stop)
+}
 
 /// The legs a stop is to close from now on, and why; `None` when it stays as it is. `stop_legs` are the legs it closes now and
 /// `wanted_longs` the longs the template's stop type sells (contract id, ratio, sold). `quote` is a leg's bid: `None` while the leg
@@ -61,8 +88,8 @@ pub(super) fn converted_legs(
         }
     }
     if rules.short_to_vertical {
-        // Above the price of the conversion to Short too, or the next look would take it out again.
-        let enough = |bid: Decimal| bid >= BACK_TO_VERTICAL_BID && rules.vertical_to_short.is_none_or(|price| bid > price);
+        // Clearly above the price of the conversion to Short too, or a bid moving around it would convert the stop back and forth.
+        let enough = |bid: Decimal| bid >= BACK_TO_VERTICAL_BID && rules.vertical_to_short.is_none_or(|price| bid >= price + BACK_TO_VERTICAL_GAP);
         let back: Vec<(i32, i32, bool)> =
             wanted_longs.iter().filter(|leg| !stop_legs.iter().any(|held| held.0 == leg.0) && bid(leg.0).is_some_and(enough)).copied().collect();
         if !back.is_empty() {
@@ -92,12 +119,9 @@ pub(super) fn before_time_of_day(now: chrono::NaiveTime, at: (i32, i32)) -> bool
         .is_none_or(|from| now < from)
 }
 
-/// The price typed for "Convert Vertical to Short": a number from 0 up (a comma taken as the decimal point).
-pub(super) fn conversion_price(text: &str) -> Option<Decimal> {
-    crate::pricing::parse_decimal(text).filter(|price| *price >= Decimal::ZERO)
-}
+impl App {}
 
-impl App {
+impl Engine {
     /// The conversions of the settings that are switched on, for the trade expiring on `expiry`; New York time `now`.
     fn conversion_rules(&self, expiry: &str, now: chrono::NaiveDateTime) -> ConversionRules {
         let flags = self.settings.convert_flags;
@@ -110,7 +134,7 @@ impl App {
         let today = now.format("%Y%m%d").to_string();
         let zero_dte_short = zero_dte_due(self.settings.time_flags.convert_0dte_enabled, expiry, &today, now.time(), at);
         ConversionRules {
-            vertical_to_short: flags.convert_vertical_to_short_enabled.then(|| conversion_price(&self.settings.convert_vertical_to_short_price)).flatten(),
+            vertical_to_short: flags.convert_vertical_to_short_enabled.then(|| NumberField::VerticalToShortPrice.value(&self.settings).ok()).flatten(),
             zero_dte_short,
             short_to_vertical: flags.convert_short_to_vertical_enabled && before_time_of_day(now.time(), at),
         }
@@ -130,6 +154,14 @@ impl App {
         if !any || !self.trading_allowed() || self.tws_cmd_sender.is_none() {
             return;
         }
+        let price_unusable = flags.convert_vertical_to_short_enabled && NumberField::VerticalToShortPrice.value(&self.settings).is_err();
+        if price_unusable && !self.watch.conversion_price_warned {
+            self.log(&format!(
+                "WARNING: \"Convert Vertical Stop to Short\" is on, but its bid price \"{}\" is not a number of 0 or more - no stop is converted to Short",
+                self.settings.convert_vertical_to_short_price.trim()
+            ));
+        }
+        self.watch.conversion_price_warned = price_unusable;
         for index in 0..self.trades_stored.len() {
             let Some(trade) = self.trades_stored.get(index).cloned() else { continue };
             let Some(adjustments) = trade.adjustments.clone() else { continue };
@@ -153,7 +185,26 @@ impl App {
             let quote = |con_id: i32| {
                 chain_quote(chains, con_id).filter(|q| q.ask.is_some() || q.bid >= Decimal::ZERO).map(|q| Some(q.bid).filter(|bid| *bid >= Decimal::ZERO))
             };
-            let Some((legs, reason)) = converted_legs(&adjustments.legs, &wanted, &quote, rules) else { continue };
+            let Some((legs, reason)) = converted_legs(&adjustments.legs, &wanted, &quote, rules) else {
+                self.watch.conversion_held.remove(&trade.key());
+                continue;
+            };
+            let bid_and_ask = |con_id: i32| chain_quote(chains, con_id).map(|q| (Some(q.bid).filter(|bid| *bid >= Decimal::ZERO), q.ask));
+            let cost = cost_to_close(&legs, &bid_and_ask);
+            let stop = trade.stop_now();
+            if stop.is_none_or(|stop| fires_at_once(cost, stop)) {
+                if self.watch.conversion_held.insert(trade.key()) {
+                    let shown = |price: Option<Decimal>| price.map_or_else(|| "unknown".to_string(), |p| p.normalize().to_string());
+                    self.log(&format!(
+                        "WARNING: {}: {reason} - held back: the new legs cost {} to close against the stop at {}, so the stop would fire at once; the stop stays as it is",
+                        trade.label(),
+                        shown(cost),
+                        shown(stop)
+                    ));
+                }
+                continue;
+            }
+            self.watch.conversion_held.remove(&trade.key());
             self.watch.conversion_tried.insert(trade.key(), instant);
             self.start_stop_conversion(index, &trade, legs, reason);
         }
@@ -203,10 +254,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::clock::test_days::expiry;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     const SHORT: (i32, i32, bool) = (1, 1, false);
     const LONG: (i32, i32, bool) = (2, 1, true);
@@ -239,10 +287,31 @@ mod tests {
         assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.10")), rules).map(|(legs, _)| legs), Some(vec![SHORT, LONG]));
         assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.09")), rules), None, "below 0.10");
         let high = ConversionRules { vertical_to_short: Some(d("0.20")), short_to_vertical: true, ..ConversionRules::default() };
-        assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.20")), high), None, "at the price it would only be taken out again");
+        assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.24")), high), None, "less than 0.05 above the price");
+        assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.25")), high).map(|(legs, _)| legs), Some(vec![SHORT, LONG]));
         assert_eq!(converted_legs(&[SHORT], &[], &bids(Some("0.10")), rules), None, "the template's stop type wants no long");
         let off = ConversionRules { vertical_to_short: Some(d("0.05")), ..ConversionRules::default() };
         assert_eq!(converted_legs(&[SHORT], &[LONG], &bids(Some("0.10")), off), None, "switched off");
+    }
+
+    #[test]
+    fn the_cost_to_close_buys_the_shorts_at_the_ask_and_sells_the_longs_at_the_bid() {
+        let quote = |con_id: i32| match con_id {
+            1 => Some((Some(d("1.40")), Some(d("1.50")))),
+            2 => Some((Some(d("0.30")), Some(d("0.35")))),
+            3 => Some((None, Some(d("0.05")))),
+            4 => Some((Some(d("1.00")), None)),
+            _ => None,
+        };
+        assert_eq!(cost_to_close(&[SHORT, LONG], &quote), Some(d("1.20")));
+        assert_eq!(cost_to_close(&[SHORT], &quote), Some(d("1.50")));
+        assert_eq!(cost_to_close(&[(1, 2, false), (2, 1, true)], &quote), Some(d("2.70")), "times the ratio");
+        assert_eq!(cost_to_close(&[SHORT, (3, 1, true)], &quote), Some(d("1.50")), "a long without a bid brings nothing");
+        assert_eq!(cost_to_close(&[(4, 1, false)], &quote), None, "a short without an ask");
+        assert_eq!(cost_to_close(&[SHORT, (9, 1, true)], &quote), None, "a leg not quoted");
+        assert!(!fires_at_once(Some(d("0.89")), d("0.90")));
+        assert!(fires_at_once(Some(d("0.90")), d("0.90")));
+        assert!(fires_at_once(None, d("0.90")), "unknown: not risked");
     }
 
     #[test]
@@ -260,7 +329,5 @@ mod tests {
         assert!(!zero_dte_due(false, &expiry(4), &expiry(4), at("15:30"), (15, 0)), "switched off");
         assert!(before_time_of_day(at("14:59"), (15, 0)));
         assert!(!before_time_of_day(at("15:00"), (15, 0)));
-        assert_eq!(conversion_price(" 0,05 "), Some(d("0.05")));
-        assert_eq!(conversion_price("-1"), None);
     }
 }

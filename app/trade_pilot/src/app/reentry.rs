@@ -4,6 +4,7 @@
 //! window, same checks), so everything an entry has to pass is passed again. A chain of re-entries is limited by
 //! `reentry_max_entries` and by the template's deadline; once the daily profit target is reached there are none.
 
+use super::engine::Engine;
 use super::App;
 use crate::schedule::{QuantityRule, Schedule};
 use crate::schedule_run::{next_id, ReEntry, RunStatus, ScheduleRun};
@@ -87,7 +88,9 @@ struct ReEntryPlan<'a> {
     ending: Ending,
 }
 
-impl App {
+impl App {}
+
+impl Engine {
     /// The short/long ratio of a trade at its entry (the asks of its short legs over the asks of its long legs),
     /// as text; `None` while a leg has no ask or the trade has no long leg.
     pub(super) fn entry_ratio(&self, planned: &crate::trade_entry::PlannedTrade) -> Option<String> {

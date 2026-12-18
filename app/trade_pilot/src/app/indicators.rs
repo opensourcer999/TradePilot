@@ -3,6 +3,7 @@
 //! newest one forming), and a request that has been silent for six minutes is made again. Until the bars are there the
 //! rule's value is not known and the check says so.
 
+use super::engine::Engine;
 use super::{App, Duration, Instant};
 use crate::bars::{Bar, BarSeries};
 use crate::condition::{Condition, Input, Snapshot};
@@ -30,7 +31,7 @@ pub(super) struct IndicatorState {
     received: HashMap<String, Instant>,
 }
 
-/// What `App::ema_reading` finds: the averages at the last closed bar (`now`) and at the one before (`before`), as (fast, slow).
+/// What `Engine::ema_reading` finds: the averages at the last closed bar (`now`) and at the one before (`before`), as (fast, slow).
 pub(super) struct EmaReading {
     /// The date of the last closed bar.
     pub date: String,
@@ -103,7 +104,27 @@ fn decimal(value: f64) -> Option<Decimal> {
     Decimal::try_from(value).ok()
 }
 
-impl App {
+impl App {}
+
+#[cfg(test)]
+impl IndicatorState {
+    /// How many series have bars.
+    pub(super) fn series_len(&self) -> usize {
+        self.series.len()
+    }
+
+    /// Makes every request and bar look `by` older.
+    pub(super) fn age(&mut self, by: Duration) {
+        for (at, _) in self.asked.values_mut() {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+        for at in self.received.values_mut() {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
+}
+
+impl Engine {
     /// The snapshot with the bars the rules of `condition` need for the underlying `symbol`; bars that are not there yet are
     /// asked for (the rule is then not known until they arrive).
     pub(super) fn with_bars(&mut self, mut snapshot: Snapshot, condition: &Condition, symbol: &str) -> Snapshot {
@@ -192,23 +213,5 @@ impl App {
     /// A new session with TWS: the bars and the requests of the old one are void.
     pub(super) fn forget_indicator_bars(&mut self) {
         self.indicators = IndicatorState::default();
-    }
-}
-
-#[cfg(test)]
-impl IndicatorState {
-    /// How many series have bars.
-    pub(super) fn series_len(&self) -> usize {
-        self.series.len()
-    }
-
-    /// Makes every request and bar look `by` older.
-    pub(super) fn age(&mut self, by: Duration) {
-        for (at, _) in self.asked.values_mut() {
-            *at = at.checked_sub(by).unwrap_or(*at);
-        }
-        for at in self.received.values_mut() {
-            *at = at.checked_sub(by).unwrap_or(*at);
-        }
     }
 }

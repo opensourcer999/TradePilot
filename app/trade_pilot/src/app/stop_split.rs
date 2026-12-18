@@ -4,11 +4,14 @@
 //! It goes in steps, each once TWS has confirmed the one before: first the stop (and stop-limit) of the trade is cancelled, then its
 //! profit targets, then the trade is split into its two sides, and each side gets a profit target and a stop of its own. Once started
 //! the split is finished even if the short has gained again meanwhile: the trade has no stop by then, and the sides carry the same
-//! stop price. Nothing is sent while the safety gate is shut or TWS is not connected.
+//! stop price. A split starts only while the market is open, the safety gate holds and TWS is connected; one that has started goes
+//! on also when the switch is turned off, and it is kept over a restart (`split_pending.json`), since the trade has no stop until it
+//! is finished. While no order can be sent it waits, and says so: the trade has no stop meanwhile.
 
 use super::attach::working_target_ids;
-use super::stop_conversion::conversion_price;
+use super::engine::Engine;
 use super::{chain_quote, fix_price, live_legs, trade_exit, App, Decimal, Instant, StopAdjustments, StoredTrade, TradeStatus};
+use crate::setting_numbers::NumberField;
 use std::time::Duration;
 use strategy::trade_split::{split_due, split_sides, splittable, ShortQuote};
 
@@ -49,38 +52,93 @@ pub(super) fn split_step(trade: &StoredTrade) -> SplitStep {
     }
 }
 
-impl App {
+impl App {}
+
+/// The stop record of a side whose trade had none (it was placed before the legs of the stop were kept): the stop of the template on
+/// the side's short.
+fn fresh_stop_record(template: &super::TradeTemplate, side: &StoredTrade) -> StopAdjustments {
+    let short = side.short_put.as_ref().or(side.short_call.as_ref()).map(|leg| leg.con_id);
+    StopAdjustments {
+        order_type: template.stop_order_type.clone(),
+        stop: side.stop_price.map(|p| p.normalize().to_string()),
+        trailing_offset: Some(template.stop_offset.to_string()),
+        limit_offset: template.stop_limit_offset,
+        market_offset: template.stop_limit_market_offset,
+        legs: short.map(|con_id| vec![(con_id, 1, false)]).unwrap_or_default(),
+        trigger_method: template.stop_trigger,
+        outside_rth: template.order_flags.extended_hour_stop,
+        ..StopAdjustments::default()
+    }
+}
+
+impl Engine {
     /// Whether the full stop split of `trade` has started (its exit orders are left alone by the
     /// stop adjustments and conversions meanwhile).
     pub(super) fn split_started(&self, trade: &StoredTrade) -> bool {
         self.watch.split_pending.contains_key(&trade.key())
     }
 
-    /// One look at every open trade the split applies to (see the module).
-    pub(super) fn check_stop_splits(&mut self, instant: Instant) {
-        if !self.settings.convert_flags.iron_fly_stop_split_enabled || !self.trading_allowed() || self.tws_cmd_sender.is_none() {
+    /// A split that has started cannot go on (the safety gate is shut - the kill switch, say - or TWS is not connected): said once,
+    /// as a warning, a notice and a missing-stop mail, since the trade's stop may be cancelled already.
+    fn split_waits(&mut self, trade: &StoredTrade) {
+        if !self.watch.split_paused.insert(trade.key()) {
             return;
         }
-        let Some(price) = conversion_price(&self.settings.iron_fly_stop_split_price) else { return };
-        for index in 0..self.trades_stored.len() {
-            let Some(trade) = self.trades_stored.get(index).cloned() else { continue };
-            let started = self.split_started(&trade);
-            if started && !trade.is_open() {
-                // Closed meanwhile (its profit target filled before it was cancelled, say): nothing is left to split.
-                if !trade.is_split() {
-                    self.log(&format!("Full stop split of {}: the trade ended meanwhile - not split", trade.label()));
+        let label = trade.label();
+        self.log(&format!(
+            "WARNING: full stop split of {label} waits: no order can be sent (safety gate or kill switch, or not connected) - the trade may have NO stop until it goes on"
+        ));
+        self.show_notice(format!(
+            "{label}: {}",
+            self.tr(
+                "the full stop split waits - no order can be sent; the trade may have no stop",
+                "Der Full-Stop-Split wartet - es kann keine Order gesendet werden; der Trade hat evtl. keinen Stop"
+            )
+        ));
+        self.notify_missing_stop(&[format!("{label}: the full stop split waits, no order can be sent - the trade may have NO stop")]);
+    }
+
+    /// The split of the trade `key` is over: forgotten, also in the file.
+    fn end_split(&mut self, key: &str) -> Option<StoredTrade> {
+        self.watch.split_paused.remove(key);
+        let snapshot = self.watch.split_pending.remove(key);
+        self.save_split_pending();
+        snapshot
+    }
+
+    /// Reads the splits that had started before the last end of the app (once, and again after a switch of the trading mode): those
+    /// of trades still open go on.
+    pub(super) fn load_split_pending(&mut self) {
+        if self.watch.split_loaded {
+            return;
+        }
+        self.watch.split_loaded = true;
+        if !cfg!(test) {
+            self.watch.split_file = crate::storage::mode_dir(self.link.trading_live).ok().map(|dir| dir.join("split_pending.json"));
+        }
+        self.read_split_pending();
+    }
+
+    /// Reads `watch.split_file`.
+    pub(super) fn read_split_pending(&mut self) {
+        let Some(path) = self.watch.split_file.clone() else { return };
+        match crate::storage::read_json_file::<std::collections::HashMap<String, StoredTrade>>(&path) {
+            Ok(stored) => {
+                for (key, snapshot) in stored {
+                    if self.trades_stored.iter().any(|t| t.is_open() && t.key() == key) {
+                        self.log(&format!("Full stop split of {} goes on after the restart", snapshot.label()));
+                        self.watch.split_pending.insert(key, snapshot);
+                    }
                 }
-                self.watch.split_pending.remove(&trade.key());
-                continue;
             }
-            if !started && !self.split_wanted(&trade, price) {
-                continue;
-            }
-            if !started {
-                self.log(&format!("Full stop split of {}: a short is at a bid of {price} or below - cancelling the stop", trade.label()));
-                self.watch.split_pending.insert(trade.key(), trade.clone());
-            }
-            self.split_tick(index, &trade, instant);
+            Err(reason) => self.log(&format!("WARNING: full stop split: {reason} - a split that had started is not known")),
+        }
+    }
+
+    fn save_split_pending(&mut self) {
+        let Some(path) = self.watch.split_file.clone() else { return };
+        if let Err(reason) = crate::storage::write_json_file(&path, &self.watch.split_pending) {
+            self.log(&format!("WARNING: full stop split: {reason} - after a restart a split that has started may not go on"));
         }
     }
 
@@ -97,6 +155,45 @@ impl App {
             Some(ShortQuote { bid: Some(quote.bid).filter(|bid| *bid >= Decimal::ZERO), ask: quote.ask })
         };
         split_due(quote(trade.short_put.as_ref()), quote(trade.short_call.as_ref()), price) && split_sides(trade, &self.exec_history).is_ok()
+    }
+}
+
+impl Engine {
+    /// One look at every open trade the split applies to (see the module).
+    pub(super) fn check_stop_splits(&mut self, instant: Instant) {
+        let can_send = self.trading_allowed() && self.tws_cmd_sender.is_some();
+        let starts = self.settings.convert_flags.iron_fly_stop_split_enabled && can_send && self.market_is_open();
+        let price = if starts { NumberField::SplitPrice.value(&self.settings).ok() } else { None };
+        if price.is_none() && self.watch.split_pending.is_empty() {
+            return;
+        }
+        for index in 0..self.trades_stored.len() {
+            let Some(trade) = self.trades_stored.get(index).cloned() else { continue };
+            let started = self.split_started(&trade);
+            if started && !trade.is_open() {
+                // Closed meanwhile (its profit target filled before it was cancelled, say): nothing is left to split.
+                if !trade.is_split() {
+                    self.log(&format!("Full stop split of {}: the trade ended meanwhile - not split", trade.label()));
+                }
+                self.end_split(&trade.key());
+                continue;
+            }
+            if started && !can_send {
+                self.split_waits(&trade);
+                continue;
+            }
+            if !started {
+                let Some(price) = price else { continue };
+                if !self.split_wanted(&trade, price) {
+                    continue;
+                }
+                self.log(&format!("Full stop split of {}: a short is at a bid of {price} or below - cancelling the stop", trade.label()));
+                self.watch.split_pending.insert(trade.key(), trade.clone());
+                self.save_split_pending();
+            }
+            self.watch.split_paused.remove(&trade.key());
+            self.split_tick(index, &trade, instant);
+        }
     }
 
     /// The next step of a split that has started.
@@ -128,7 +225,7 @@ impl App {
     /// Splits the trade at `index`, whose exit orders are all gone, into its two sides, and places the exits of each side.
     fn split_trade(&mut self, index: usize, trade: &StoredTrade) {
         let label = trade.label();
-        let snapshot = self.watch.split_pending.remove(&trade.key());
+        let snapshot = self.end_split(&trade.key());
         // The prices of the cancelled stop and target are taken from the trade as it was when the split started.
         let mut basis = trade.clone();
         if let Some(before) = snapshot {
@@ -198,30 +295,10 @@ impl App {
     }
 }
 
-/// The stop record of a side whose trade had none (it was placed before the legs of the stop were kept): the stop of the template on
-/// the side's short.
-fn fresh_stop_record(template: &super::TradeTemplate, side: &StoredTrade) -> StopAdjustments {
-    let short = side.short_put.as_ref().or(side.short_call.as_ref()).map(|leg| leg.con_id);
-    StopAdjustments {
-        order_type: template.stop_order_type.clone(),
-        stop: side.stop_price.map(|p| p.normalize().to_string()),
-        trailing_offset: Some(template.stop_offset.to_string()),
-        limit_offset: template.stop_limit_offset,
-        market_offset: template.stop_limit_market_offset,
-        legs: short.map(|con_id| vec![(con_id, 1, false)]).unwrap_or_default(),
-        trigger_method: template.stop_trigger,
-        outside_rth: template.order_flags.extended_hour_stop,
-        ..StopAdjustments::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[test]
     fn a_target_that_is_reached_already_is_lowered_to_ten_cents_above_the_ask() {

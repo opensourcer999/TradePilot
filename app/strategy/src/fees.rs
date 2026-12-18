@@ -85,10 +85,7 @@ pub fn trade_fees_indexed<S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
     use crate::test_days::expiry;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     fn fill(exec_id: &str, order_id: i32, con_id: i32) -> StoredExecution {
         StoredExecution {
@@ -102,10 +99,10 @@ mod tests {
             sec_type: "OPT".to_string(),
             expiry: expiry(0),
             right: "P".to_string(),
-            strike: 7300.0,
+            strike: d("7300.0"),
             side: "BOT".to_string(),
-            quantity: 1.0,
-            price: 1.0,
+            quantity: rust_decimal::Decimal::from(1),
+            price: d("1.0"),
         }
     }
 

@@ -2,16 +2,19 @@
 //! takes `POST /signal` with a JSON body of the fields `Token`, `Instance`, `TriggerID`, `CloseTriggerID` and `Timestamp`,
 //! checks it and hands the signal to the app. Nothing outside this computer can reach it unless the person forwards a port
 //! or a tunnel to it; the token (and the instance name) in the body is what a request must know, and a request whose
-//! timestamp is more than ten minutes off is refused, so a recorded one cannot be sent again later.
+//! timestamp is more than ten minutes off is refused, and so is a request received already, so a recorded one cannot be sent
+//! again.
 //!
-//! The server accepts one connection at a time, reads at most a few kilobytes with a short time limit, and takes at most
-//! five requests a second. It does nothing but parse and check: what a signal causes is decided by the app.
+//! The server accepts one connection at a time and reads at most a few kilobytes with a short time limit; after a refused
+//! request the next one waits a moment, so a token cannot be guessed quickly. It does nothing but parse and check: what a
+//! signal causes is decided by the app.
 
 use crate::http_error::{client, error_text};
 use serde::Deserialize;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -26,8 +29,11 @@ pub const DEFAULT_PORT: u16 = 8765;
 const MAX_REQUEST: usize = 8192;
 /// How long a connection may take to send its request.
 const READ_LIMIT: Duration = Duration::from_secs(3);
-/// The shortest time between two accepted requests.
+/// The shortest time after a refused request before the next one is read.
 const MIN_GAP: Duration = Duration::from_millis(200);
+/// How long a request that was accepted is remembered, so the same one is refused when it comes again: as long as its
+/// timestamp can be within `MAX_AGE_SECONDS` of now (before and after).
+const SEEN_FOR: Duration = Duration::from_mins(20);
 /// How far the timestamp of a request may be from now, in seconds.
 const MAX_AGE_SECONDS: i64 = 600;
 
@@ -49,26 +55,30 @@ impl Default for WebhookConfig {
     }
 }
 
-/// `count` random hexadecimal characters (from the random keys the standard library gives every hasher, mixed with the time).
-fn random_hex(count: usize) -> String {
+/// `count` random hexadecimal characters from the random source of the operating system.
+///
+/// # Errors
+///
+/// The operating system gives no random bytes.
+fn random_hex(count: usize) -> io::Result<String> {
+    let mut bytes = vec![0_u8; count.div_ceil(2)];
+    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(format!("no random bytes from the operating system: {error}")))?;
     let mut text = String::new();
-    let mut round = 0_u64;
-    while text.len() < count {
-        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
-        hasher.write_u64(round);
-        hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
-        let _ = write!(text, "{:016x}", hasher.finish());
-        round += 1;
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
     }
     text.truncate(count);
-    text
+    Ok(text)
 }
 
 impl WebhookConfig {
     /// A configuration with a new token and instance name.
-    #[must_use]
-    pub fn generated() -> Self {
-        Self { port: DEFAULT_PORT, token: random_hex(32), instance: random_hex(6) }
+    ///
+    /// # Errors
+    ///
+    /// The operating system gives no random bytes.
+    pub fn generated() -> io::Result<Self> {
+        Ok(Self { port: DEFAULT_PORT, token: random_hex(32)?, instance: random_hex(6)? })
     }
 
     /// The configuration in `path`; one is made (and written) when there is none yet or its secrets are empty.
@@ -79,7 +89,7 @@ impl WebhookConfig {
     pub fn load_or_create(path: &Path) -> io::Result<Self> {
         let mut config: Self = fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
         if config.token.len() < 16 || config.instance.is_empty() {
-            let fresh = Self::generated();
+            let fresh = Self::generated()?;
             (config.token, config.instance) = (fresh.token, fresh.instance);
             config.save(path)?;
         }
@@ -195,6 +205,7 @@ fn respond(stream: &mut TcpStream, status: u16, text: &str) {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        409 => "Conflict",
         404 => "Not Found",
         405 => "Method Not Allowed",
         408 => "Request Timeout",
@@ -252,8 +263,31 @@ impl Drop for WebhookServer {
     }
 }
 
+/// The requests accepted within `SEEN_FOR`, by a hash of their body: the same request is taken once.
+#[derive(Default)]
+struct Seen(VecDeque<(u64, Instant)>);
+
+impl Seen {
+    /// Whether `body` was accepted before (within `SEEN_FOR`); if not, it is remembered now.
+    fn again(&mut self, body: &str) -> bool {
+        let now = Instant::now();
+        while self.0.front().is_some_and(|(_, at)| now.saturating_duration_since(*at) > SEEN_FOR) {
+            self.0.pop_front();
+        }
+        let mut hasher = DefaultHasher::new();
+        body.hash(&mut hasher);
+        let key = hasher.finish();
+        if self.0.iter().any(|(seen, _)| *seen == key) {
+            return true;
+        }
+        self.0.push_back((key, now));
+        false
+    }
+}
+
 fn serve(listener: &TcpListener, config: &WebhookConfig, stop: &AtomicBool, sender: &Sender<Report>, now: fn() -> i64) {
-    let mut last_accepted: Option<Instant> = None;
+    let mut last_refused: Option<Instant> = None;
+    let mut seen = Seen::default();
     while !stop.load(Ordering::Relaxed) {
         let Ok((mut stream, peer)) = listener.accept() else {
             std::thread::sleep(Duration::from_millis(50));
@@ -263,22 +297,30 @@ fn serve(listener: &TcpListener, config: &WebhookConfig, stop: &AtomicBool, send
             continue;
         }
         let _ignored = stream.set_nonblocking(false);
-        if last_accepted.is_some_and(|at| at.elapsed() < MIN_GAP) {
+        if last_refused.is_some_and(|at| at.elapsed() < MIN_GAP) {
             // The request is read first: closing a connection with unread data resets it, and the sender would see a
             // broken connection instead of the answer.
             let _ignored = read_request(&mut stream);
             respond(&mut stream, 429, "slow down");
             continue;
         }
-        last_accepted = Some(Instant::now());
         let outcome = read_request(&mut stream).and_then(|(line, body)| {
             let mut parts = line.split_whitespace();
             match (parts.next(), parts.next().map(|path| path.split('?').next().unwrap_or(""))) {
-                (Some("POST"), Some("/signal")) => check_body(&body, config, now()),
+                (Some("POST"), Some("/signal")) => {
+                    let signal = check_body(&body, config, now())?;
+                    if seen.again(&body) {
+                        return Err(Refused(409, "this request was received already"));
+                    }
+                    Ok(signal)
+                }
                 (Some("POST"), _) => Err(Refused(404, "only /signal exists")),
                 _ => Err(Refused(405, "only POST /signal is answered")),
             }
         });
+        if outcome.is_err() {
+            last_refused = Some(Instant::now());
+        }
         match outcome {
             Ok(signal) => {
                 respond(&mut stream, 200, "OK");
@@ -406,24 +448,33 @@ mod tests {
         let elsewhere = post(port, "/other", "{}");
         assert!(elsewhere.starts_with("HTTP/1.1 404"), "{elsewhere}");
         let _ = reports.recv_timeout(Duration::from_secs(5));
-        // Two requests in a row: the second is told to slow down. Both are sent before any answer is read, so the
+        let _ = reports.recv_timeout(Duration::from_secs(5));
+        // Two good requests in a row are both taken; the same request a second time is refused.
+        std::thread::sleep(MIN_GAP + Duration::from_millis(50));
+        let first = post(port, "/signal", &body(&c.token, &c.instance, &stamp(0), "[1]"));
+        let other = post(port, "/signal", &body(&c.token, &c.instance, &stamp(1), "[1]"));
+        assert!(first.starts_with("HTTP/1.1 200") && other.starts_with("HTTP/1.1 200"), "{first} / {other}");
+        let again = post(port, "/signal", &body(&c.token, &c.instance, &stamp(0), "[1]"));
+        assert!(again.starts_with("HTTP/1.1 409"), "{again}");
+        // Right after a refused request the next one is told to slow down. Both are sent before any answer is read, so the
         // second already waits at the server when the first is done, however slow the machine is.
         std::thread::sleep(MIN_GAP + Duration::from_millis(50));
-        let first = send(port, "/signal", &body(&c.token, &c.instance, &stamp(0), "[1]"));
-        let second = send(port, "/signal", &body(&c.token, &c.instance, &stamp(0), "[1]"));
-        let (first, second) = (answer(first), answer(second));
-        assert!(first.starts_with("HTTP/1.1 200") && second.starts_with("HTTP/1.1 429"), "{first} / {second}");
+        let wrong = send(port, "/signal", &body("wrong", &c.instance, &stamp(2), "[1]"));
+        let next = send(port, "/signal", &body(&c.token, &c.instance, &stamp(3), "[1]"));
+        let (wrong, next) = (answer(wrong), answer(next));
+        assert!(wrong.starts_with("HTTP/1.1 401") && next.starts_with("HTTP/1.1 429"), "{wrong} / {next}");
     }
 
     #[test]
     fn the_config_is_made_once_with_secrets_and_read_back() {
-        let dir = std::env::temp_dir().join(format!("tradepilot-webhook-test-{}", random_hex(8)));
+        let dir = std::env::temp_dir().join(format!("tradepilot-webhook-test-{}", random_hex(8).unwrap()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("webhook.json");
         let first = WebhookConfig::load_or_create(&path).unwrap();
         assert_eq!((first.token.len(), first.instance.len(), first.port), (32, 6, DEFAULT_PORT));
         assert_eq!(WebhookConfig::load_or_create(&path).unwrap(), first, "the secrets stay");
-        assert_ne!(random_hex(32), random_hex(32));
+        assert_ne!(random_hex(32).unwrap(), random_hex(32).unwrap());
+        assert_eq!(random_hex(7).unwrap().len(), 7, "an odd count");
         let _ignored = fs::remove_dir_all(&dir);
     }
 }

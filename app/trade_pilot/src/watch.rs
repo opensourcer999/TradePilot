@@ -2,7 +2,7 @@
 //! reported again. Plain logic on `Instant`s and `Decimal`s, no `App`.
 
 use rust_decimal::Decimal;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Today's profit when it has reached the daily target, else `None`. The target counts only while there is an
@@ -74,6 +74,15 @@ impl Sustained {
     }
 }
 
+/// An opening order that is still working (`Watch::entries_working`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingEntry {
+    /// The symbol it opens a position in.
+    pub symbol: String,
+    /// The contracts (or combos) it opens.
+    pub contracts: u32,
+}
+
 /// The exit a trade keeps when the person deletes the other one. Stop and target share an OCA group, and TWS cancels the other orders
 /// of the group with the one cancelled (seen in a real session: the target ended with the deleted stop). The kept exit is placed
 /// again at its price once its orders and the deleted ones have ended.
@@ -135,8 +144,6 @@ pub struct WatchState {
     pub exit_checked: Option<Instant>,
     /// Exit orders the person (or a template time) asked to cancel: their end is expected, not a warning.
     pub user_cancelled: HashSet<i32>,
-    /// The exit the person is asked to confirm deleting: the trade (index) and whether it is the stop (else the profit target).
-    pub delete_asked: Option<(usize, bool)>,
     /// The other exit of trades whose stop or target the person deleted (see `KeptExit`).
     pub kept_exits: Vec<KeptExit>,
     /// Stops and profit targets sent again with a new price, by order id: the new price goes on the trade only once TWS
@@ -144,15 +151,34 @@ pub struct WatchState {
     pub exit_changes: HashMap<i32, Decimal>,
     /// When a stop conversion was last started, by trade (`StoredTrade::key`).
     pub conversion_tried: HashMap<String, Instant>,
+    /// Trades (by `StoredTrade::key`) whose stop conversion is held back because the new stop would fire at once; logged once until
+    /// it goes through or is no longer asked for.
+    pub conversion_held: HashSet<String>,
+    /// The unusable price of "Convert Vertical to Short" has been logged; reset once the price can be read again.
+    pub conversion_price_warned: bool,
     /// Trades (by `StoredTrade::key`) whose full stop split has started, as they were then: their stop and target prices are
     /// gone from the trade once the orders are cancelled, the sides take them from here.
     pub split_pending: HashMap<String, crate::storage::StoredTrade>,
+    /// The file the started splits are kept in over a restart (`None` in tests that set none), and whether it has been read.
+    pub split_file: Option<std::path::PathBuf>,
+    pub split_loaded: bool,
+    /// The splits that wait because no order can be sent, each reported once.
+    pub split_paused: std::collections::HashSet<String>,
+    /// The leftover long sales sent and not ended yet, with what they sell (for the log).
+    pub leftover_sales: HashMap<i32, String>,
     /// When a cancel of the split was last sent, by trade and step (`<trade key>/<step>`).
     pub split_tried: HashMap<String, Instant>,
     /// When the opening orders of the last minute were sent (for the limit of new orders per minute).
     pub entries_sent: Vec<Instant>,
-    /// The New York day (yyyyMMdd) on which today's loss reached its limit: no new position is opened on it any more.
+    /// The opening orders sent in this run that have not ended yet, by order id: template entries, their retries after a margin
+    /// rejection, and Instant Orders that open a position. They count towards the open contracts of their symbol, and the kill
+    /// switch cancels them.
+    pub entries_working: BTreeMap<i32, WorkingEntry>,
+    /// The New York day (yyyyMMdd) on which today's loss reached its limit: no new position is opened on it any more. Kept over a
+    /// restart in `loss_stop_file` (per trading mode; `None` in tests that set none), read once (`loss_stop_loaded`).
     pub loss_stop_day: Option<String>,
+    pub loss_stop_file: Option<std::path::PathBuf>,
+    pub loss_stop_loaded: bool,
 }
 
 /// Where a progressive limit close stands: the limit it was sent or last moved to (the price as typed: what the close pays, or for a
@@ -170,12 +196,6 @@ pub fn beyond_stop(stop: Decimal, close_cost: Decimal) -> bool {
     stop > Decimal::ZERO && close_cost > stop
 }
 
-/// The percent beyond the stop typed in the settings: a number from 0 up (a comma taken as the decimal point), else `None`.
-#[must_use]
-pub fn beyond_stop_percent(text: &str) -> Option<Decimal> {
-    crate::pricing::parse_decimal(text).filter(|pct| *pct >= Decimal::ZERO)
-}
-
 /// Whether a credit trade is far enough past its stop to be closed: what it costs to close is at least `percent` above the stop
 /// (0 = any cost above the stop).
 #[must_use]
@@ -190,10 +210,7 @@ pub fn far_beyond_stop(stop: Decimal, close_cost: Decimal, percent: Decimal) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[test]
     fn the_target_needs_an_open_trade_a_quote_and_a_total_above_it() {
@@ -251,8 +268,5 @@ mod tests {
         assert!(far_beyond_stop(d("1.00"), d("1.01"), d("0")), "0 % = any cost above the stop");
         assert!(!far_beyond_stop(d("1.00"), d("1.00"), d("0")), "at the stop is not beyond it");
         assert!(!far_beyond_stop(d("0"), d("5"), d("10")), "no stop");
-        assert_eq!(beyond_stop_percent(" 12,5 "), Some(d("12.5")));
-        assert_eq!(beyond_stop_percent("-1"), None);
-        assert_eq!(beyond_stop_percent(""), None);
     }
 }

@@ -292,10 +292,7 @@ pub fn trades_csv(rows: &[CsvTrade<'_>], mask_account: &dyn Fn(&str) -> String) 
 mod tests {
     use super::*;
     use crate::test_days::expiry;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     /// A credit trade of 1 contract (x100) at `open` with `profit` (None = open and unpriced).
     fn row(day: &str, kind: &str, open: &str, close: Option<&str>) -> ReportRow {

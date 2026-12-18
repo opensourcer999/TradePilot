@@ -98,6 +98,13 @@ impl TradeLegs {
         (Decimal::from(self.put_ratio.max(1)), Decimal::from(self.call_ratio.max(1)))
     }
 
+    /// Whether every held leg has an ask. A missing bid counts as -1 (no bid), so the closing figures of some trade types still come
+    /// out as a number without any quote at all; this tells such a stand-in from a real price.
+    #[must_use]
+    pub fn every_leg_quoted(&self) -> bool {
+        [self.short_put, self.long_put, self.short_call, self.long_call].iter().flatten().all(|leg| leg.quote.is_some_and(|q| q.ask.is_some()))
+    }
+
     /// `Trade.CurrentAsk`: what closing a credit trade costs now (buy the shorts at the ask, sell
     /// the longs at the bid). `None` = a quote is missing or the type is not covered.
     #[must_use]
@@ -371,10 +378,7 @@ pub fn custom_delta(legs: &[CustomHeld]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn d(s: &str) -> Decimal {
-        s.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[allow(clippy::unnecessary_wraps)] // the field it fills is an `Option`
     fn leg(strike: &str, bid: &str, ask: &str, delta: f64) -> Option<LiveLeg> {
@@ -419,6 +423,28 @@ mod tests {
         let legs = TradeLegs { short_put: unquoted("6650"), long_put: leg("6640", "0.70", "0.80", -0.11), put_ratio: 1, call_ratio: 1, ..TradeLegs::default() };
         assert_eq!(legs.current_profit("PutSpread", d("1.00"), 1, 100), None);
         assert_eq!(legs.delta(), 0.0, "no delta while a leg has none");
+    }
+
+    /// A subscribed leg that has received nothing yet has no bid (-1) and no ask: the bid of a put spread still comes out as 0, so only
+    /// `every_leg_quoted` shows that the trade has no price.
+    #[test]
+    fn a_leg_without_an_ask_leaves_the_trade_unquoted_even_where_a_bid_figure_comes_out() {
+        let silent = Some(LiveLeg { strike: d("6650"), quote: Some(LegQuote { bid: minus_one(), ask: None, delta: None }) });
+        let legs = TradeLegs { short_put: silent, long_put: silent, put_ratio: 1, call_ratio: 1, ..TradeLegs::default() };
+        assert_eq!(legs.current_bid("PutSpread"), Some(Decimal::ZERO));
+        assert!(!legs.every_leg_quoted());
+        assert!(put_spread().every_leg_quoted());
+        let no_quote =
+            TradeLegs { short_put: unquoted("6650"), long_put: leg("6640", "0.70", "0.80", -0.11), put_ratio: 1, call_ratio: 1, ..TradeLegs::default() };
+        assert!(!no_quote.every_leg_quoted());
+        let without_a_bid = TradeLegs {
+            short_put: leg("6650", "1.00", "1.10", -0.15),
+            long_put: Some(LiveLeg { strike: d("6640"), quote: Some(LegQuote { bid: minus_one(), ask: Some(d("0.05")), delta: None }) }),
+            put_ratio: 1,
+            call_ratio: 1,
+            ..TradeLegs::default()
+        };
+        assert!(without_a_bid.every_leg_quoted(), "a leg without a bid is valued without it (see above), its ask is enough");
     }
 
     #[test]

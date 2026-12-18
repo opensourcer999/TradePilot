@@ -1,6 +1,7 @@
 //! Tests of the wire format, the encoders and the decoders.
 
 use super::*;
+use rust_decimal::Decimal;
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,16 +55,23 @@ fn parses_real_account_summary_and_position_messages() {
     assert_eq!(parsed.contract_id, "265598");
     assert_eq!(parsed.symbol, "AAPL");
     assert_eq!(parsed.security_type, "STK");
-    assert_eq!(parsed.quantity, 10.0);
-    assert_eq!(parsed.average_cost, Some(150.5));
-    assert_eq!((parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier), ("", 0.0, "", None), "a stock has no option fields");
+    assert_eq!(parsed.quantity, Decimal::new(10, 0));
+    assert_eq!(parsed.average_cost, Some(Decimal::new(1505, 1)));
+    assert_eq!(
+        (parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier),
+        ("", Decimal::ZERO, "", None),
+        "a stock has no option fields"
+    );
     // A short SPX put: its contract with the multiplier; TWS gives the average cost per contract (price x multiplier).
     let (expiry, local_symbol) = (expiry(7), format!("SPXW  {}P07155000", occ(7)));
     let option =
         ["61", "3", "DU123", "945737094", "SPX", "OPT", &expiry, "7155", "P", "100", "", "USD", &local_symbol, "SPXW", "-1", "185.5"].map(str::to_string);
     let parsed = parse_position(&option).unwrap().unwrap();
-    assert_eq!((parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier), (expiry.as_str(), 7155.0, "P", Some(100.0)));
-    assert_eq!((parsed.quantity, parsed.average_cost), (-1.0, Some(185.5)));
+    assert_eq!(
+        (parsed.expiry.as_str(), parsed.strike, parsed.right.as_str(), parsed.multiplier),
+        (expiry.as_str(), Decimal::new(7155, 0), "P", Some(Decimal::ONE_HUNDRED))
+    );
+    assert_eq!((parsed.quantity, parsed.average_cost), (Decimal::NEGATIVE_ONE, Some(Decimal::new(1855, 1))));
 }
 
 #[test]
@@ -111,10 +119,10 @@ fn parses_a_real_execution_at_a_modern_server_version_with_no_wire_version_field
     assert_eq!(row.expiry, expiry);
     assert_eq!(row.sec_type, "OPT");
     assert_eq!(row.right, "C");
-    assert_eq!(row.strike, 6000.0);
+    assert_eq!(row.strike, Decimal::new(6000, 0));
     assert_eq!(row.side, "SLD");
-    assert_eq!(row.quantity, 5.0);
-    assert_eq!(row.price, 12.34);
+    assert_eq!(row.quantity, Decimal::new(5, 0));
+    assert_eq!(row.price, Decimal::new(1234, 2));
 }
 
 #[test]
@@ -170,12 +178,15 @@ fn parses_a_real_security_definition_option_parameter_message() {
 fn decodes_position_versions_without_inventing_missing_cost() {
     let v1 = ["61", "1", "DU123", "265598", "AAPL", "STK", "", "0", "", "", "SMART", "USD", "AAPL", "10", ""].map(str::to_string);
     let parsed = parse_position(&v1).unwrap().unwrap();
-    assert_eq!(parsed.quantity, 10.0);
+    assert_eq!(parsed.quantity, Decimal::new(10, 0));
     assert_eq!(parsed.average_cost, None);
     let v2 = ["61", "2", "DU123", "265598", "AAPL", "STK", "", "0", "", "", "SMART", "USD", "AAPL", "NMS", "-2", ""].map(str::to_string);
     let parsed = parse_position(&v2).unwrap().unwrap();
-    assert_eq!(parsed.quantity, -2.0);
+    assert_eq!(parsed.quantity, Decimal::new(-2, 0));
     assert_eq!(parsed.average_cost, None);
+    // From server version 101 TWS sends quantities as decimal numbers (`MIN_SERVER_VER_FRACTIONAL_POSITIONS`): kept exactly.
+    let fractional = ["61", "2", "DU123", "265598", "AAPL", "STK", "", "0", "", "", "SMART", "USD", "AAPL", "NMS", "0.1", ""].map(str::to_string);
+    assert_eq!(parse_position(&fractional).unwrap().unwrap().quantity, Decimal::new(1, 1));
     let mut incomplete = v2.to_vec();
     incomplete[1] = "3".into();
     assert!(parse_position(&incomplete).is_err());
@@ -664,7 +675,7 @@ fn live_tws_order_can_be_repriced_and_cancelled() {
             match event_rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(TwsEvent::OrderStatus { order_id: id, status, filled, remaining, .. }) if id == order_id => {
                     eprintln!("order {id}: {status} filled {filled} remaining {remaining}");
-                    statuses.push(status);
+                    statuses.push(status.to_string());
                 }
                 Ok(TwsEvent::Log(line)) if !line.contains("fields: 59|") => eprintln!("TWS: {line}"),
                 _ => {}
@@ -1015,9 +1026,16 @@ fn a_time_condition_and_several_conditions_follow_each_other() {
 fn the_condition_types_are_the_ones_of_the_ib_api() {
     let price = IbCondition::Price { and_next: false, is_more: false, price: 1.0, con_id: 1, exchange: String::new(), trigger_method: 0 };
     let time = IbCondition::Time { and_next: false, is_more: false, time: String::new() };
-    assert_eq!((price.type_code(), time.type_code()), (1, 3), "OrderConditionType.Price = 1, Time = 3");
+    assert_eq!((encode::condition_type_code(&price), encode::condition_type_code(&time)), (1, 3), "OrderConditionType.Price = 1, Time = 3");
     // A price keeps the shortest text that reads back the same, like double.ToString() does.
-    let fields = IbCondition::Price { and_next: true, is_more: false, price: 0.1 + 0.2, con_id: 1, exchange: String::new(), trigger_method: 0 }.fields();
+    let fields = encode::condition_fields(&IbCondition::Price {
+        and_next: true,
+        is_more: false,
+        price: 0.1 + 0.2,
+        con_id: 1,
+        exchange: String::new(),
+        trigger_method: 0,
+    });
     assert_eq!(fields.get(2).map(String::as_str), Some("0.30000000000000004"));
 }
 
@@ -1059,7 +1077,7 @@ fn a_commission_report_yields_the_execution_and_its_amount() {
         ["59", "1", "0000e0d5.6a1b2c3d.01.01", "1.3", "USD", "1.7976931348623157E308", "1.7976931348623157E308", ""].map(str::to_string).to_vec();
     match parse_commission_report(&fields) {
         Some(TwsEvent::Commission { exec_id, commission, currency }) => {
-            assert_eq!((exec_id.as_str(), commission, currency.as_str()), ("0000e0d5.6a1b2c3d.01.01", 1.3, "USD"));
+            assert_eq!((exec_id.as_str(), commission, currency.as_str()), ("0000e0d5.6a1b2c3d.01.01", Decimal::new(13, 1), "USD"));
         }
         _ => panic!("a commission was expected"),
     }
@@ -1211,6 +1229,81 @@ fn the_first_option_computation_of_each_tick_type_is_logged_as_tws_sent_it() {
     );
 }
 
+/// The log lines `handle_incoming_message` writes for `fields`.
+fn logged_for(fields: &[&str]) -> Vec<String> {
+    let (sender, receiver) = mpsc::channel();
+    let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+    crate::connection::handle_incoming_message(&fields, 200, 1, &sender).unwrap();
+    receiver.try_iter().filter_map(|e| if let TwsEvent::Log(line) = e { Some(line) } else { None }).collect()
+}
+
+#[test]
+fn a_message_of_tws_that_cannot_be_read_is_written_to_the_log_with_its_fields() {
+    for (kind, fields) in [
+        ("orderStatus", vec!["3", "4508", "Submitted", "x", "1", "0"]),
+        ("tickPrice", vec!["1", "6", "5001", "4", "not a price"]),
+        ("tickSize", vec!["2", "6", "5001"]),
+        ("commissionReport", vec!["59", "1", ""]),
+        ("contractDetailsEnd", vec!["52", "1", ""]),
+        ("historicalData", vec!["17", ""]),
+        ("securityDefinitionOptionParameterEnd", vec!["76", ""]),
+    ] {
+        let lines = logged_for(&fields);
+        let expected = format!("TWS: {kind} message not read, fields: {}", fields.join("|"));
+        assert_eq!(lines, [expected], "{kind}");
+    }
+}
+
+#[test]
+fn an_unknown_message_of_tws_is_logged_with_the_account_masked() {
+    let lines = logged_for(&["999", "1", "U1234567", "DU7654321", "text"]);
+    assert_eq!(lines, ["TWS: unhandled message type, fields: 999|1|U123***4567|DU76***4321|text"]);
+}
+
+#[test]
+fn what_tws_sends_before_the_first_order_id_is_handled_once_the_session_has_started() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut head = [0; 4];
+        socket.read_exact(&mut head).unwrap();
+        let mut size = [0; 4];
+        socket.read_exact(&mut size).unwrap();
+        let mut version = vec![0; u32::from_be_bytes(size) as usize];
+        socket.read_exact(&mut version).unwrap();
+        let handshake = b"178\x0020261110 20:05:00\0";
+        socket.write_all(&u32::try_from(handshake.len()).unwrap().to_be_bytes()).unwrap();
+        socket.write_all(handshake).unwrap();
+        let _start_api = read_api_frame(&mut socket, Instant::now() + Duration::from_secs(2)).unwrap().unwrap();
+        // An order status before nextValidId, as TWS may send for an order it still holds.
+        send_outgoing_message(&mut socket, 178, 3, &["4508".into(), "PreSubmitted".into(), "0".into(), "1".into(), "0".into()]).unwrap();
+        send_outgoing_message(&mut socket, 178, 9, &["1".into(), "4509".into()]).unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(4));
+    });
+    let (sender, receiver) = mpsc::channel();
+    let (_cmd_sender, cmd_receiver) = mpsc::channel();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let session_stop = stop.clone();
+    let client = thread::spawn(move || tws_session_at("127.0.0.1", address.port(), 1, &sender, &cmd_receiver, &session_stop));
+    let mut order = Vec::new();
+    while order.len() < 3 {
+        match receiver.recv_timeout(Duration::from_secs(4)).unwrap() {
+            TwsEvent::Connected { .. } => order.push("connected".to_string()),
+            TwsEvent::NextOrderId(id) => order.push(format!("next id {id}")),
+            TwsEvent::OrderStatus { order_id, status, .. } => order.push(format!("order {order_id} {status}")),
+            TwsEvent::Failed(error) => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(order, ["connected", "next id 4509", "order 4508 PreSubmitted"]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = release_tx.send(());
+    let _ = client.join();
+    server.join().unwrap();
+}
+
 #[test]
 fn the_current_time_of_tws_is_read_as_the_ib_client_reads_it() {
     // IB's client: `currentTime` is 49, version, then the time in seconds since 1970 (`CurrentTimeEvent`).
@@ -1290,12 +1383,18 @@ fn the_portfolio_is_asked_for_by_account_and_each_position_read_with_the_values_
         "DU1234567",
     ];
     let row = parse_portfolio_value(&fields(&put)).expect("a full message");
-    assert_eq!((row.account.as_str(), row.con_id, row.quantity), ("DU1234567", 945_737_094, -1.0));
-    assert_eq!((row.market_price, row.market_value, row.average_cost, row.unrealized_pnl), (61.2, -6120.0, 7556.37, 1436.37));
+    assert_eq!((row.account.as_str(), row.con_id, row.quantity), ("DU1234567", 945_737_094, Decimal::NEGATIVE_ONE));
+    assert_eq!(
+        (row.market_price, row.market_value, row.average_cost, row.unrealized_pnl),
+        (Some(Decimal::new(612, 1)), Some(Decimal::new(-6120, 0)), Some(Decimal::new(755_637, 2)), Some(Decimal::new(143_637, 2)))
+    );
     // A treasury bill: no option fields, the same places.
     let bill =
         ["7", "8", "1234", "US-T", "BILL", &bill_maturity, "0", "", "", "", "USD", "912797XX1", "", "10", "99.1", "991", "980.43", "10.57", "0", "DU1234567"];
-    assert_eq!(parse_portfolio_value(&fields(&bill)).map(|r| (r.market_value, r.unrealized_pnl)), Some((991.0, 10.57)));
+    assert_eq!(
+        parse_portfolio_value(&fields(&bill)).map(|r| (r.market_value, r.unrealized_pnl)),
+        Some((Some(Decimal::new(991, 0)), Some(Decimal::new(1057, 2))))
+    );
     // An older version leaves fields out; a garbled number is not read: nothing rather than shifted values.
     let mut old = put;
     old[1] = "7";
@@ -1303,6 +1402,10 @@ fn the_portfolio_is_asked_for_by_account_and_each_position_read_with_the_values_
     let mut garbled = put;
     garbled[15] = "x";
     assert_eq!(parse_portfolio_value(&fields(&garbled)), None);
+    // A figure TWS left unset (the largest double) keeps the row, without that figure.
+    let mut unset = put;
+    unset[14] = "1.7976931348623157E308";
+    assert_eq!(parse_portfolio_value(&fields(&unset)).map(|r| (r.market_price, r.quantity)), Some((None, Decimal::NEGATIVE_ONE)));
 }
 
 #[test]
@@ -1344,9 +1447,9 @@ fn the_head_of_an_open_order_gives_its_contract_and_its_prices_for_every_server_
     let info = parse_open_order(&fields(&combo_stop), 200).expect("the head is complete");
     assert_eq!(
         (info.order_id, info.sec_type.as_str(), info.action.as_str(), info.order_type.as_str(), info.limit_price, info.aux_price),
-        (11, "BAG", "BUY", "STP", None, Some(1.2))
+        (11, "BAG", "BUY", "STP", None, Some(Decimal::new(12, 1)))
     );
-    assert_eq!((info.total_quantity, info.tif.as_str(), info.oca_group.as_str()), (1.0, "DAY", "TradePilot-11"));
+    assert_eq!((info.total_quantity, info.tif.as_str(), info.oca_group.as_str()), (Decimal::ONE, "DAY", "TradePilot-11"));
     assert_eq!((info.account.as_str(), info.order_ref.as_str(), info.client_id, info.perm_id), ("DU1234567", "TraPi-11 (SL)", 0, 123));
 
     // A limit order of one option; an empty aux price is none as well.
@@ -1381,13 +1484,13 @@ fn the_head_of_an_open_order_gives_its_contract_and_its_prices_for_every_server_
     ];
     let info = parse_open_order(&fields(&option_target), 200).unwrap();
     assert_eq!((info.client_id, info.perm_id), (1, 456), "clientId and permId follow orderRef");
-    assert_eq!((info.con_id, info.expiry.as_str(), info.strike, info.right.as_str()), (945_737_094, target_expiry.as_str(), 7155.0, "P"));
-    assert_eq!((info.total_quantity, info.limit_price, info.aux_price, info.oca_group.as_str()), (2.0, Some(0.2), None, ""));
+    assert_eq!((info.con_id, info.expiry.as_str(), info.strike, info.right.as_str()), (945_737_094, target_expiry.as_str(), Decimal::new(7155, 0), "P"));
+    assert_eq!((info.total_quantity, info.limit_price, info.aux_price, info.oca_group.as_str()), (Decimal::new(2, 0), Some(Decimal::new(2, 1)), None, ""));
 
     // Below server version 145 the message version comes first: from 32 on the same head follows.
     let mut old = vec!["5", "34"];
     old.extend_from_slice(&option_target[1..]);
-    assert_eq!(parse_open_order(&fields(&old), 144).map(|i| (i.order_id, i.limit_price)), Some((12, Some(0.2))));
+    assert_eq!(parse_open_order(&fields(&old), 144).map(|i| (i.order_id, i.limit_price)), Some((12, Some(Decimal::new(2, 1)))));
     // An older message version leaves out contract fields: nothing is read rather than shifted fields.
     old[1] = "31";
     assert_eq!(parse_open_order(&fields(&old), 144), None);
@@ -1403,7 +1506,7 @@ fn order_status_carries_the_average_fill_price() {
     let fields: Vec<String> = ["3", "42", "Filled", "1", "0", "-2.35", "9", "0", "-2.35", "0", "", "0"].iter().map(std::string::ToString::to_string).collect();
     match parse_order_status(&fields, 200) {
         Some(TwsEvent::OrderStatus { order_id: 42, status, filled, remaining, avg_fill_price }) => {
-            assert_eq!((status.as_str(), filled, remaining, avg_fill_price), ("Filled", 1.0, 0.0, -2.35));
+            assert_eq!((status.as_str(), filled, remaining, avg_fill_price), ("Filled", Decimal::ONE, Decimal::ZERO, Some(Decimal::new(-235, 2))));
         }
         _ => panic!("orderStatus not parsed"),
     }
@@ -1491,7 +1594,7 @@ fn an_order_entered_by_hand_in_tws_comes_from_client_0_with_order_id_0_and_its_p
     let info = parse_open_order(&fields, 200).unwrap();
     assert_eq!((info.order_id, info.client_id, info.perm_id), (0, 0, 622_296_617));
     assert_eq!((info.con_id, info.symbol.as_str(), info.action.as_str(), info.order_type.as_str()), (676_632_085, "INTC", "SELL", "LMT"));
-    assert_eq!((info.limit_price, info.aux_price, info.tif.as_str(), info.order_ref.as_str()), (Some(0.05), Some(0.0), "GTC", ""));
+    assert_eq!((info.limit_price, info.aux_price, info.tif.as_str(), info.order_ref.as_str()), (Some(Decimal::new(5, 2)), Some(Decimal::ZERO), "GTC", ""));
     assert_eq!(info.account, "DU1234567");
     // Client 1 gets it as an order of another client.
     let (sender, receiver) = mpsc::channel();
@@ -1554,7 +1657,7 @@ fn the_stop_price_of_a_trailing_stop_is_read_after_the_reference_price_type() {
     assert_eq!(parse_open_order(&fields, 200).unwrap().trail_stop_price, None);
     let mut trailing = fields.clone();
     trailing[73] = "1.35".into();
-    assert_eq!(parse_open_order(&trailing, 200).unwrap().trail_stop_price, Some(1.35));
+    assert_eq!(parse_open_order(&trailing, 200).unwrap().trail_stop_price, Some(Decimal::new(135, 2)));
     assert_eq!(open_order_combo_legs(&trailing, 200), Some((Vec::new(), 80)), "the legs are found as before");
     trailing[73] = "1.7976931348623157E308".into();
     assert_eq!(open_order_trail_stop_price(&trailing, 200), None, "the unset value");
@@ -1564,7 +1667,7 @@ fn the_stop_price_of_a_trailing_stop_is_read_after_the_reference_price_type() {
     plain.extend(fields[62..63].iter().cloned());
     plain.extend(fields[71..].iter().cloned());
     plain[65] = "2.5".into();
-    assert_eq!(open_order_trail_stop_price(&plain, 200), Some(2.5));
+    assert_eq!(open_order_trail_stop_price(&plain, 200), Some(Decimal::new(25, 1)));
 }
 
 #[test]

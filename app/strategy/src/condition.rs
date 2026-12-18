@@ -821,11 +821,8 @@ pub fn upsert(list: &mut Vec<Condition>, mut condition: Condition) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::d;
     use chrono::NaiveDate;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
 
     fn snapshot() -> Snapshot {
         Snapshot {

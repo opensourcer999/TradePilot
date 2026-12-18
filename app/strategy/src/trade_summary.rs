@@ -325,6 +325,7 @@ pub fn display_percent(fraction: Decimal) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::d;
 
     #[test]
     fn a_euro_amount_is_never_shown_as_dollars() {
@@ -352,10 +353,6 @@ mod tests {
         assert!(trade.is_open(), "a stored trade without a status is open");
         trade.status = "Gone".into();
         assert_eq!((trade.is_open(), trade.state()), (false, None));
-    }
-
-    fn d(s: &str) -> Decimal {
-        s.parse().unwrap()
     }
 
     fn trade(status: TradeStatus, open: &str, close: Option<&str>, pl: Option<&str>) -> TradeRecord {

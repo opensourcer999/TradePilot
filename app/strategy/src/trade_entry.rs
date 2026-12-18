@@ -660,7 +660,7 @@ pub fn select_trade(input: &EntryInput) -> EntryOutcome {
 /// Min OTM of the put and the call side; an Iron Fly without one sits just inside the money.
 fn min_otm_of(trade_type: &str, symbol: &str, n: &Numbers) -> (Decimal, Option<Decimal>) {
     let (mut min_otm, mut min_otm_call) = (n.min_otm, n.min_otm_call);
-    if trade_type == "IronFly" {
+    if TradeType::parse(trade_type) == Some(TradeType::IronFly) {
         let default = if matches!(symbol, "SPX" | "ES") { Decimal::new(-25, 1) } else { Decimal::new(-5, 1) };
         if min_otm == Decimal::ZERO {
             min_otm = default;
@@ -1023,8 +1023,19 @@ fn filter_trades(
     let trade_type = t.trade_type.as_str();
     let kind = |property: fn(TradeType) -> bool| crate::trade_type::is(trade_type, property);
     if matches!(
-        trade_type,
-        "PutSpread" | "ShortCall" | "LongCall" | "ShortPut" | "PutCalendar" | "PutDebitSpread" | "LongPut" | "CallCalendar" | "CallSpread" | "CallDebitSpread"
+        TradeType::parse(trade_type),
+        Some(
+            TradeType::PutSpread
+                | TradeType::ShortCall
+                | TradeType::LongCall
+                | TradeType::ShortPut
+                | TradeType::PutCalendar
+                | TradeType::PutDebitSpread
+                | TradeType::LongPut
+                | TradeType::CallCalendar
+                | TradeType::CallSpread
+                | TradeType::CallDebitSpread
+        )
     ) {
         if n.min_entry > Decimal::ZERO {
             trades.retain(|v| v.price().is_some_and(|p| p >= n.min_entry));
@@ -1035,7 +1046,7 @@ fn filter_trades(
             log.push(format!("Trade - Filter Trades on max entry price complete ({} possible trades)", trades.len()));
         }
     }
-    if trade_type == "IronFly" {
+    if TradeType::parse(trade_type) == Some(TradeType::IronFly) {
         let two = Decimal::TWO;
         let center = if min_otm_call == Some(min_otm) {
             price.checked_mul(two)
@@ -1117,8 +1128,10 @@ fn choose_sides(
     };
     let put_side = SideTarget { preference, target_type: put.target_type, min: put.min, max: put.max };
     let call_side = SideTarget { preference: t.preference_call.as_str(), target_type: call.target_type, min: call.min, max: call.max };
-    let same_targets =
-        trade_type == "IronCondor" && preference == t.preference_call && n.target_min_call == Some(n.target_min) && n.target_max_call == Some(n.target_max);
+    let same_targets = TradeType::parse(trade_type) == Some(TradeType::IronCondor)
+        && preference == t.preference_call
+        && n.target_min_call == Some(n.target_min)
+        && n.target_max_call == Some(n.target_max);
     if same_targets {
         trades = sort_trades(trades, &put_side, price, open);
     } else {
@@ -1139,7 +1152,7 @@ fn choose_sides(
 
     let mut put_leg: Option<Vertical> = None;
     let mut call_leg: Option<Vertical> = None;
-    let ic = matches!(trade_type, "IronCondor" | "IronCondor-Full");
+    let ic = matches!(TradeType::parse(trade_type), Some(TradeType::IronCondor | TradeType::IronCondorFull));
     if put.target_type == "Premium" && same_targets && matches!(preference, "Highest premium" | "Lowest premium") && ic {
         for v in &trades {
             let needs_put = put_leg.is_none() && kind(TradeType::builds_put_verticals) && !is_debit(trade_type);
@@ -1184,7 +1197,10 @@ fn entry_of(
 ) -> Option<(Option<Vertical>, Option<Vertical>, Option<Decimal>)> {
     let mut found = false;
     let mut entry: Option<Decimal> = None;
-    if matches!(trade_type, "IronCondor" | "IronCondor-Full" | "IronFly" | "ShortStrangle" | "LongStrangle") {
+    if matches!(
+        TradeType::parse(trade_type),
+        Some(TradeType::IronCondor | TradeType::IronCondorFull | TradeType::IronFly | TradeType::ShortStrangle | TradeType::LongStrangle)
+    ) {
         if let (Some(c), Some(p)) = (&call, &put) {
             found = true;
             entry = if t.call_ratio > 1 || t.put_ratio > 1 {
@@ -1196,19 +1212,19 @@ fn entry_of(
             };
         }
     }
-    if matches!(trade_type, "PutSpread" | "LongPut" | "ShortPut") {
+    if matches!(TradeType::parse(trade_type), Some(TradeType::PutSpread | TradeType::LongPut | TradeType::ShortPut)) {
         if let Some(p) = &put {
             found = true;
-            entry = if trade_type == "LongPut" { p.mid_price() } else { p.price() };
+            entry = if TradeType::parse(trade_type) == Some(TradeType::LongPut) { p.mid_price() } else { p.price() };
         }
     }
-    if matches!(trade_type, "CallSpread" | "LongCall" | "ShortCall") {
+    if matches!(TradeType::parse(trade_type), Some(TradeType::CallSpread | TradeType::LongCall | TradeType::ShortCall)) {
         if let Some(c) = &call {
             found = true;
-            entry = if trade_type == "LongCall" { c.mid_price() } else { c.price() };
+            entry = if TradeType::parse(trade_type) == Some(TradeType::LongCall) { c.mid_price() } else { c.price() };
         }
     }
-    if trade_type == "PutDebitSpread" {
+    if TradeType::parse(trade_type) == Some(TradeType::PutDebitSpread) {
         if let Some(p) = put.take() {
             let flipped = p.flipped();
             entry = flipped.price();
@@ -1216,7 +1232,7 @@ fn entry_of(
             found = true;
         }
     }
-    if trade_type == "CallDebitSpread" {
+    if TradeType::parse(trade_type) == Some(TradeType::CallDebitSpread) {
         if let Some(c) = call.take() {
             let flipped = c.flipped();
             entry = flipped.price();
@@ -1224,7 +1240,7 @@ fn entry_of(
             found = true;
         }
     }
-    if trade_type == "LongIronCondor-Full" {
+    if TradeType::parse(trade_type) == Some(TradeType::LongIronCondorFull) {
         if let (Some(p), Some(c)) = (&put, &call) {
             let (fp, fc) = (p.flipped(), c.flipped());
             entry = fc.price().zip(fp.price()).and_then(|(a, b)| a.checked_add(b));
@@ -1245,8 +1261,18 @@ fn quote_problems(input: &EntryInput, trade_type: &str, symbol: &str, put: Optio
         abort = true;
     }
     let short_side_types = matches!(
-        trade_type,
-        "IronCondor" | "PutSpread" | "CallSpread" | "IronFly" | "IronCondor-Full" | "DoubleCalendar" | "ShortStrangle" | "ShortPut" | "ShortCall"
+        TradeType::parse(trade_type),
+        Some(
+            TradeType::IronCondor
+                | TradeType::PutSpread
+                | TradeType::CallSpread
+                | TradeType::IronFly
+                | TradeType::IronCondorFull
+                | TradeType::DoubleCalendar
+                | TradeType::ShortStrangle
+                | TradeType::ShortPut
+                | TradeType::ShortCall
+        )
     );
     let long_side_types = crate::trade_type::is(trade_type, TradeType::closes_longs_always);
     for (name, v) in [("Put", put), ("Call", call)] {
@@ -1270,16 +1296,18 @@ fn quote_problems(input: &EntryInput, trade_type: &str, symbol: &str, put: Optio
 fn test_trade_price(entry: Decimal, trade_type: &str, symbol: &str, log: &mut Vec<String>) -> Option<Decimal> {
     log.push("TEST TRADE MODE - Uncheck 'Test Trade' on the Instant Trade page to use live pricing.".into());
     let debit_type = matches!(
-        trade_type,
-        "DoubleCalendar"
-            | "PutDebitSpread"
-            | "CallCalendar"
-            | "LongStrangle"
-            | "PutCalendar"
-            | "LongCall"
-            | "LongPut"
-            | "CallDebitSpread"
-            | "LongIronCondor-Full"
+        TradeType::parse(trade_type),
+        Some(
+            TradeType::DoubleCalendar
+                | TradeType::PutDebitSpread
+                | TradeType::CallCalendar
+                | TradeType::LongStrangle
+                | TradeType::PutCalendar
+                | TradeType::LongCall
+                | TradeType::LongPut
+                | TradeType::CallDebitSpread
+                | TradeType::LongIronCondorFull
+        )
     );
     let step = if matches!(symbol, "SPX" | "ES" | "NDX") {
         Some((Decimal::from(5), Decimal::new(10, 2)))
@@ -1366,11 +1394,12 @@ pub fn select_calendar(input: &CalendarInput) -> EntryOutcome {
     let price = input.price;
     let ex = &input.expiries;
     let mut out = EntryOutcome::default();
-    let (puts, calls) = match trade_type {
-        "DoubleCalendar" => (true, true),
-        "PutCalendar" => (true, false),
-        "CallCalendar" => (false, true),
-        other => return no_trade(out, &format!("Trade - {other} is not a calendar")),
+    let kind = TradeType::parse(trade_type);
+    let (puts, calls) = match kind {
+        Some(TradeType::DoubleCalendar) => (true, true),
+        Some(TradeType::PutCalendar) => (true, false),
+        Some(TradeType::CallCalendar) => (false, true),
+        _ => return no_trade(out, &format!("Trade - {trade_type} is not a calendar")),
     };
     let Some(numbers) = calendar_numbers(t) else {
         return no_trade(out, "Trade - template has an invalid number (NaN/infinite)");
@@ -1424,10 +1453,10 @@ pub fn select_calendar(input: &CalendarInput) -> EntryOutcome {
     out.log.push("Selecting the trade".into());
 
     // The side(s) the trade type needs must be there; the entry price is their sum (negative = debit).
-    let sides: Vec<&Vertical> = match (trade_type, &put, &call) {
-        ("DoubleCalendar", Some(p), Some(c)) => vec![c, p],
-        ("PutCalendar", Some(p), _) => vec![p],
-        ("CallCalendar", _, Some(c)) => vec![c],
+    let sides: Vec<&Vertical> = match (kind, &put, &call) {
+        (Some(TradeType::DoubleCalendar), Some(p), Some(c)) => vec![c, p],
+        (Some(TradeType::PutCalendar), Some(p), _) => vec![p],
+        (Some(TradeType::CallCalendar), _, Some(c)) => vec![c],
         _ => Vec::new(),
     };
     let trade_text = display_trade(call.as_ref().filter(|_| calls), put.as_ref().filter(|_| puts));
@@ -1913,7 +1942,17 @@ fn planned_trades(
     let mut trades = Vec::new();
     let qty_put = qty.checked_mul(u32::try_from(put_ratio).unwrap_or(1)).ok_or("quantity too large")?;
     let qty_call = qty.checked_mul(u32::try_from(call_ratio).unwrap_or(1)).ok_or("quantity too large")?;
-    let whole = matches!(trade_type, "IronFly" | "IronCondor-Full" | "LongStrangle" | "ShortStrangle" | "LongIronCondor-Full" | "DoubleCalendar");
+    let whole = matches!(
+        TradeType::parse(trade_type),
+        Some(
+            TradeType::IronFly
+                | TradeType::IronCondorFull
+                | TradeType::LongStrangle
+                | TradeType::ShortStrangle
+                | TradeType::LongIronCondorFull
+                | TradeType::DoubleCalendar
+        )
+    );
     if whole {
         let strikes = [put, call].iter().flatten().map(|v| side_strikes(v)).collect::<Vec<_>>().join("  ");
         let legs = planned_legs(put, call, u32::try_from(put_ratio).unwrap_or(1), u32::try_from(call_ratio).unwrap_or(1));
@@ -1942,9 +1981,10 @@ fn planned_trades(
             }
         };
         if let Some(c) = call {
-            let kept = matches!(trade_type, "LongCall" | "CallDebitSpread" | "ShortCall" | "CallCalendar");
+            let kept =
+                matches!(TradeType::parse(trade_type), Some(TradeType::LongCall | TradeType::CallDebitSpread | TradeType::ShortCall | TradeType::CallCalendar));
             trades.push(PlannedTrade {
-                trade_type: if kept { trade_type.to_string() } else { "CallSpread".to_string() },
+                trade_type: if kept { trade_type.to_string() } else { TradeType::CallSpread.as_str().to_string() },
                 qty: qty_call,
                 strikes: side_strikes(c),
                 price_share: share(cp),
@@ -1955,9 +1995,10 @@ fn planned_trades(
             });
         }
         if let Some(p) = put {
-            let kept = matches!(trade_type, "LongPut" | "PutDebitSpread" | "ShortPut" | "PutCalendar");
+            let kept =
+                matches!(TradeType::parse(trade_type), Some(TradeType::LongPut | TradeType::PutDebitSpread | TradeType::ShortPut | TradeType::PutCalendar));
             trades.push(PlannedTrade {
-                trade_type: if kept { trade_type.to_string() } else { "PutSpread".to_string() },
+                trade_type: if kept { trade_type.to_string() } else { TradeType::PutSpread.as_str().to_string() },
                 qty: qty_put,
                 strikes: side_strikes(p),
                 price_share: share(pp),
@@ -2057,7 +2098,7 @@ fn build_custom_order(symbol: &str, exchange: String, price: Decimal, qty: u32, 
     }
     let planned_legs = PlannedLegs { put_ratio: 1, call_ratio: 1, expiry, ..PlannedLegs::default() };
     order.trades.push(PlannedTrade {
-        trade_type: "Custom".to_string(),
+        trade_type: TradeType::Custom.as_str().to_string(),
         qty: trade_qty,
         strikes,
         price_share: Decimal::ONE,
@@ -2117,7 +2158,7 @@ pub fn build_entry_order(template: &TradeTemplate, outcome: &EntryOutcome, qty: 
     }
     // `LmtPrice = price * -1` (a credit is a BUY of the combo at a negative price); a
     // LongStrangle's price already has the combo's sign.
-    let mut limit = if trade_type == "LongStrangle" { price } else { -price };
+    let mut limit = if TradeType::parse(trade_type) == Some(TradeType::LongStrangle) { price } else { -price };
     let mut order = EntryOrder {
         symbol: symbol.clone(),
         sec_type: "BAG",
@@ -2208,12 +2249,12 @@ fn fill_limit_step(template: &TradeTemplate, symbol: &str, legs: usize, action: 
     let call_premium = template.target_type_call.contains("Premium");
     let below_min_entry = n.min_entry > Decimal::ZERO && price < n.min_entry;
     let beyond_max_entry = n.max_entry > Decimal::ZERO && price > n.max_entry;
-    let outside_target = match template.trade_type.as_str() {
-        "LongPut" | "PutDebitSpread" => put_premium && (price > put_max || beyond_max_entry),
-        "LongCall" | "CallDebitSpread" => call_premium && (price > call_max || beyond_max_entry),
-        "ShortPut" | "PutSpread" => put_premium && (price < put_min || below_min_entry),
-        "ShortCall" | "CallSpread" => call_premium && (price < call_min || below_min_entry),
-        other => !is_debit(other) && price < n.min_entry,
+    let outside_target = match template.kind() {
+        Some(TradeType::LongPut | TradeType::PutDebitSpread) => put_premium && (price > put_max || beyond_max_entry),
+        Some(TradeType::LongCall | TradeType::CallDebitSpread) => call_premium && (price > call_max || beyond_max_entry),
+        Some(TradeType::ShortPut | TradeType::PutSpread) => put_premium && (price < put_min || below_min_entry),
+        Some(TradeType::ShortCall | TradeType::CallSpread) => call_premium && (price < call_min || below_min_entry),
+        _ => !is_debit(&template.trade_type) && price < n.min_entry,
     };
     let crosses_zero = next.is_zero() || (next < Decimal::ZERO) != (limit < Decimal::ZERO);
     let beyond_limits = bounded && (outside_target || below_min_entry || beyond_max_entry);
@@ -2225,10 +2266,7 @@ mod tests {
     use super::*;
     use crate::templates::ExitSwitches;
     use crate::test_days::expiry;
-
-    fn d(s: &str) -> Decimal {
-        s.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     fn leg(con_id: i32, right: &str, strike: Decimal, bid: Decimal, ask: Decimal, delta: f64) -> Leg {
         Leg {

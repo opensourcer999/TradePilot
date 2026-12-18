@@ -377,7 +377,7 @@ fn finish_custom(input: &CustomInput<'_>, custom: CustomEntry, limits: (Decimal,
         return fail(out, "Trade - entry price could not be computed (overflow)");
     };
     if input.test_trade {
-        let kind = if entry < Decimal::ZERO { "LongCall" } else { "Custom" };
+        let kind = if entry < Decimal::ZERO { crate::trade_type::TradeType::LongCall } else { crate::trade_type::TradeType::Custom }.as_str();
         let Some(moved) = super::test_trade_price(price, kind, symbol, &mut out.log) else {
             return fail(out, "Trade - entry price could not be computed (overflow)");
         };
@@ -393,11 +393,8 @@ fn finish_custom(input: &CustomInput<'_>, custom: CustomEntry, limits: (Decimal,
 mod tests {
     use super::*;
     use crate::test_days::expiry;
+    use crate::test_support::d;
     use crate::trade_entry::WorkingSide;
-
-    fn d(s: &str) -> Decimal {
-        s.parse().unwrap()
-    }
 
     fn leg(con_id: i32, right: &str, strike: &str, bid: &str, ask: &str, delta: f64, expiry: &str) -> Leg {
         Leg {

@@ -1,6 +1,6 @@
 //! Encoders: the fields of the messages sent to TWS.
 
-use crate::{IbContract, IbOrder, REQ_MKT_DATA_GENERIC_TICKS};
+use crate::{IbCondition, IbContract, IbOrder, REQ_MKT_DATA_GENERIC_TICKS};
 
 // ------------------------------------------------------------------------
 // Real order/market-data wire encoding (IBApi.EClient/Order/Contract/IBParamsList).
@@ -505,8 +505,8 @@ fn encode_order_hedge_and_algo(f: &mut Vec<String>, server_version: i32, order: 
         f.push(order.conditions.len().to_string());
         if !order.conditions.is_empty() {
             for condition in &order.conditions {
-                f.push(condition.type_code().to_string());
-                f.extend(condition.fields());
+                f.push(condition_type_code(condition).to_string());
+                f.extend(condition_fields(condition));
             }
             f.push(param_bool(order.condition_flags.conditions_ignore_rth));
             f.push(param_bool(order.condition_flags.conditions_cancel_order));
@@ -702,4 +702,24 @@ pub fn encode_req_executions(server_version: i32, req_id: i32, filter: &IbExecut
         }
     }
     f
+}
+
+/// The condition type TWS knows `condition` by (`OrderConditionType`).
+pub(crate) fn condition_type_code(condition: &IbCondition) -> i32 {
+    match condition {
+        IbCondition::Price { .. } => 1,
+        IbCondition::Time { .. } => 3,
+    }
+}
+
+/// The fields `OrderCondition.Serialize` writes, in its order: the connection ("a"/"o"), the operator, the value, then what the
+/// kind adds (a contract: id and exchange, a price: the trigger method).
+pub(crate) fn condition_fields(condition: &IbCondition) -> Vec<String> {
+    let connection = |and_next: bool| if and_next { "a" } else { "o" }.to_string();
+    match condition {
+        IbCondition::Price { and_next, is_more, price, con_id, exchange, trigger_method } => {
+            vec![connection(*and_next), param_bool(*is_more), price.to_string(), con_id.to_string(), exchange.clone(), trigger_method.to_string()]
+        }
+        IbCondition::Time { and_next, is_more, time } => vec![connection(*and_next), param_bool(*is_more), time.clone()],
+    }
 }

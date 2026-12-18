@@ -1,11 +1,14 @@
 //! Custom trades in the app: the preview that finds the legs of a custom template in the live chains (the entry, the order and
 //! the record of the trade are the common path of all template trades). See `trade_entry::custom` for the selection.
 
+use super::engine::Engine;
 use super::{dec, expiry_for_dte, template_strategy_and_name, App, Duration, EntrySelection, TradeTemplate};
 use crate::trade_entry::custom::{select_custom, CustomInput};
 use std::fmt::Write as _;
 
-impl App {
+impl App {}
+
+impl Engine {
     /// PREVIEW Trade for a `Custom` template: the expiration of each leg is worked out from its DTE (moved to the
     /// next trading day when the template allows it), the chains that are not loaded yet are asked for, and `select_custom`
     /// finds the legs. No order.

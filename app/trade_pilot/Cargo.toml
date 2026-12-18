@@ -5,7 +5,7 @@ name = "trade_pilot"
 # FileVersion/ProductVersion resource embedded by build.rs. In the V1.1.X series,
 # increase X by 1 for each code change, up to 99. The built .exe is named
 # TradePilot-V{major}.{minor}.{patch}.exe by build.ps1.
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 publish = false
 license.workspace = true
@@ -33,6 +33,7 @@ raw-window-handle = "0.6"
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "rustls", "aws-lc-rs", "webpki-roots"] }
 keyring = "4.2"
+getrandom = "0.3"
 
 [lints]
 workspace = true

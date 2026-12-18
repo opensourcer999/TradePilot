@@ -21,10 +21,11 @@ use crate::pricing::fix_price;
 use crate::records::{ExitLevels, StopAdjustments, StoredExecution, StoredTrade};
 use crate::trade_exit::leg_prices;
 use crate::trade_summary::TradeStatus;
+use crate::trade_type::TradeType;
 use rust_decimal::Decimal;
 
 /// The trade types that are split.
-pub const SPLIT_TYPES: [&str; 3] = ["IronCondor-Full", "IronFly", "ShortStrangle"];
+pub const SPLIT_TYPES: [TradeType; 3] = [TradeType::IronCondorFull, TradeType::IronFly, TradeType::ShortStrangle];
 
 /// A leg's quote for the split: the bid (`None` while there is none) and the ask (`None` while there is none).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +48,7 @@ impl ShortQuote {
 /// stop order type other than `None` (`stop_wanted`).
 #[must_use]
 pub fn splittable(trade: &StoredTrade, stop_type: &str, stop_wanted: bool) -> bool {
-    SPLIT_TYPES.contains(&trade.trade_type.as_str())
+    trade.kind().is_some_and(|kind| SPLIT_TYPES.contains(&kind))
         && trade.is_open()
         && trade.close_order_id.is_none()
         && trade.custom_legs.is_none()
@@ -73,12 +74,12 @@ pub enum Side {
 }
 
 impl Side {
-    fn trade_type(self, whole: &str) -> &'static str {
-        match (self, whole == "ShortStrangle") {
-            (Self::Put, false) => "PutSpread",
-            (Self::Put, true) => "ShortPut",
-            (Self::Call, false) => "CallSpread",
-            (Self::Call, true) => "ShortCall",
+    fn trade_type(self, whole: Option<TradeType>) -> TradeType {
+        match (self, whole == Some(TradeType::ShortStrangle)) {
+            (Self::Put, false) => TradeType::PutSpread,
+            (Self::Put, true) => TradeType::ShortPut,
+            (Self::Call, false) => TradeType::CallSpread,
+            (Self::Call, true) => TradeType::ShortCall,
         }
     }
 
@@ -97,7 +98,7 @@ impl Side {
 ///
 /// The reason as text: a type that is not split, a short missing, or the fills of a leg not known.
 pub fn split_sides(trade: &StoredTrade, executions: &[StoredExecution]) -> Result<[StoredTrade; 2], String> {
-    if !SPLIT_TYPES.contains(&trade.trade_type.as_str()) || trade.short_put.is_none() || trade.short_call.is_none() {
+    if !trade.kind().is_some_and(|kind| SPLIT_TYPES.contains(&kind)) || trade.short_put.is_none() || trade.short_call.is_none() {
         return Err("only an IronFly, IronCondor-Full or ShortStrangle with both shorts can be split".to_string());
     }
     let put = side_trade(trade, Side::Put);
@@ -132,7 +133,7 @@ fn side_trade(trade: &StoredTrade, side: Side) -> StoredTrade {
     // The fill prices are wanted per option: the ratio goes into the contracts (`finish_side`).
     part.put_ratio = 1;
     part.call_ratio = 1;
-    part.trade_type = side.trade_type(&trade.trade_type).to_string();
+    part.trade_type = side.trade_type(trade.kind()).to_string();
     let (short, long) = match side {
         Side::Put => (&part.short_put, &part.long_put),
         Side::Call => (&part.short_call, &part.long_call),
@@ -227,10 +228,7 @@ mod tests {
     use super::*;
     use crate::records::{StopAdjustment, StoredLeg};
     use crate::test_days::expiry;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     fn leg(con_id: i32, strike: &str) -> StoredLeg {
         StoredLeg { con_id, strike: strike.to_string() }
@@ -299,10 +297,10 @@ mod tests {
             sec_type: "OPT".into(),
             expiry: expiry(4),
             right: String::new(),
-            strike: 0.0,
+            strike: d("0.0"),
             side: side.into(),
-            quantity: 2.0,
-            price,
+            quantity: rust_decimal::Decimal::from(2),
+            price: crate::pricing::dec(price).unwrap(),
         }
     }
 

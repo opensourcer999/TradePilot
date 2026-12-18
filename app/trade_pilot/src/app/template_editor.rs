@@ -12,6 +12,7 @@ use super::{
 };
 use super::{Decimal, RichText, ORANGE_WARN};
 use crate::template_form::{Part, TemplateLayout};
+use strategy::trade_type::TradeType;
 
 /// What the cards of the editor share: the errors of the last save (each faulty field is outlined
 /// in red and the first one is scrolled to), the layout of the trade type and the names of the
@@ -63,8 +64,8 @@ pub(super) fn details_card(ui: &mut egui::Ui, form: &mut TemplateForm, ctx: &Edi
             labeled(ui, "Name", |ui| ctx.checked(ui, &mut form.name, 300.0, Field::Name));
             labeled(ui, "Symbol", |ui| form_combo(ui, "tt_symbol", &mut form.symbol, &SYMBOLS, 120.0));
             let mut types: Vec<&str> = TRADE_TYPES.to_vec();
-            if form.trade_type == "Custom" {
-                types.push("Custom");
+            if TradeType::parse(&form.trade_type) == Some(TradeType::Custom) {
+                types.push(TradeType::Custom.as_str());
             }
             if labeled(ui, "Trade Type", |ui| form_combo(ui, "tt_trade_type", &mut form.trade_type, &types, 170.0)) {
                 form.on_trade_type_changed();

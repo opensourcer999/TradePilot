@@ -10,7 +10,8 @@ Usage (in the project root):
 param(
     [switch]$Run,
     [switch]$Debug,
-    [switch]$SkipClippy
+    [switch]$SkipClippy,
+    [string]$DesktopDir
 )
 
 & (Join-Path $PSScriptRoot "app\build.ps1") @PSBoundParameters

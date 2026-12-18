@@ -9,6 +9,8 @@
 use crate::storage::{StoredExecution, StoredLeg, StoredTrade};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, Row};
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -393,11 +395,24 @@ pub fn update_trade(path: &Path, trade: &StoredTrade) -> io::Result<()> {
     Ok(())
 }
 
+/// A number for a `REAL` column (the strike, quantity and price of an execution are `REAL`, as in every earlier version).
+fn to_real(value: Decimal) -> rusqlite::Result<f64> {
+    value.to_f64().ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(format!("{value} is no number").into()))
+}
+
+/// The number in the `REAL` column `index` of `row`, read the same way as every number of TWS (`pricing::dec`).
+fn from_real(row: &Row, index: usize) -> rusqlite::Result<Decimal> {
+    let number: f64 = row.get(index)?;
+    crate::pricing::dec(number)
+        .ok_or_else(|| rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Real, format!("{number} is no number").into()))
+}
+
 fn insert_execution(connection: &Connection, e: &StoredExecution) -> rusqlite::Result<usize> {
+    let (strike, quantity, price) = (to_real(e.strike)?, to_real(e.quantity)?, to_real(e.price)?);
     connection.execute(
         "INSERT OR IGNORE INTO executions (exec_id, time, account, symbol, con_id, order_id, order_ref, sec_type, expiry, opt_right, strike, side, quantity, price)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        params![e.exec_id, e.time, e.account, e.symbol, e.con_id, e.order_id, e.order_ref, e.sec_type, e.expiry, e.right, e.strike, e.side, e.quantity, e.price],
+        params![e.exec_id, e.time, e.account, e.symbol, e.con_id, e.order_id, e.order_ref, e.sec_type, e.expiry, e.right, strike, e.side, quantity, price],
     )
 }
 
@@ -420,10 +435,10 @@ pub fn load_executions(path: &Path) -> io::Result<Vec<StoredExecution>> {
                 sec_type: r.get(7)?,
                 expiry: r.get(8)?,
                 right: r.get(9)?,
-                strike: r.get(10)?,
+                strike: from_real(r, 10)?,
                 side: r.get(11)?,
-                quantity: r.get(12)?,
-                price: r.get(13)?,
+                quantity: from_real(r, 12)?,
+                price: from_real(r, 13)?,
             })
         })
         .map_err(io_error)?;
@@ -493,6 +508,7 @@ fn migrate_files(connection: &Connection, dir: &Path) -> io::Result<(usize, usiz
 mod tests {
     use super::*;
     use crate::clock::test_days::expiry;
+    use crate::test_support::d;
     use crate::test_support::TempDir;
 
     fn temp_dir(name: &str) -> TempDir {
@@ -583,10 +599,10 @@ mod tests {
             sec_type: "OPT".into(),
             expiry: expiry(-3),
             right: "P".into(),
-            strike: 7535.0,
+            strike: d("7535.0"),
             side: "SLD".into(),
-            quantity: 1.0,
-            price: 1.4,
+            quantity: rust_decimal::Decimal::from(1),
+            price: d("1.4"),
         }
     }
 

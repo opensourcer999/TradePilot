@@ -506,15 +506,13 @@ pub struct ViewFlags {
     pub settings_clean_logs: bool,
 }
 
-/// The switches of the grid, the backup and the SPX estimate.
+/// The switches of the grid and the backup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MiscFlags {
     /// The `settings_mobile_grid` switch.
     pub settings_mobile_grid: bool,
     /// The `daily_backup_enabled` switch.
     pub daily_backup_enabled: bool,
-    /// The `estimate_spx_extended_hours` switch.
-    pub estimate_spx_extended_hours: bool,
 }
 
 /// Which events send an e-mail, and the opened event as webhook.
@@ -700,7 +698,7 @@ pub struct PersistedSettings {
     /// The switches of the logs.
     #[serde(flatten)]
     pub view_flags: ViewFlags,
-    /// The switches of the grid, the backup and the SPX estimate.
+    /// The switches of the grid and the backup.
     #[serde(flatten)]
     pub misc_flags: MiscFlags,
     /// Which events send an e-mail, and the opened event as webhook.
@@ -726,6 +724,91 @@ pub struct PersistedSettings {
     /// none, so the news of every country come as before.
     #[serde(default)]
     pub news_regions_off: Vec<String>,
+}
+
+/// When the app reconnects to the TWS on its own (Settings > Maintain Connection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaintainConnection {
+    /// Never.
+    Disabled,
+    /// At any time.
+    Always,
+    /// Only while the market is open.
+    MarketHours,
+}
+
+impl MaintainConnection {
+    /// The choices, in the order the settings page offers them.
+    pub const ALL: [Self; 3] = [Self::Disabled, Self::Always, Self::MarketHours];
+
+    /// The text `settings.json` keeps.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::Always => "Always",
+            Self::MarketHours => "Market Hours",
+        }
+    }
+
+    /// The choice a stored text names; an unknown text is `Disabled` (the "Enabled" of earlier builds is
+    /// rewritten to "Always" when the settings are loaded).
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "Always" => Self::Always,
+            "Market Hours" => Self::MarketHours,
+            _ => Self::Disabled,
+        }
+    }
+}
+
+/// What happens to a bought leg left over after a stop that buys back only the shorts
+/// (Settings > Long Strike Reuse).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LongStrikeReuse {
+    /// It stays in the account; a later trade can reuse it.
+    Ignore,
+    /// It is sold at market if it has a bid.
+    Sell,
+}
+
+impl LongStrikeReuse {
+    /// The choices, in the order the settings page offers them.
+    pub const ALL: [Self; 2] = [Self::Ignore, Self::Sell];
+
+    /// The text `settings.json` keeps.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "Ignore",
+            Self::Sell => "Sell",
+        }
+    }
+
+    /// The choice a stored text names; anything but "Sell" is `Ignore`.
+    #[must_use]
+    pub fn parse(text: &str) -> Self {
+        if text == "Sell" {
+            Self::Sell
+        } else {
+            Self::Ignore
+        }
+    }
+}
+
+impl PersistedSettings {
+    /// The Maintain Connection choice.
+    #[must_use]
+    pub fn maintain_connection(&self) -> MaintainConnection {
+        MaintainConnection::parse(&self.settings_maintain_connection)
+    }
+
+    /// The Long Strike Reuse choice.
+    #[must_use]
+    pub fn long_strike_reuse(&self) -> LongStrikeReuse {
+        LongStrikeReuse::parse(&self.long_strike_reuse)
+    }
 }
 
 /// Replaces the stored copy of `trade` (same day, order, trade type and strikes) in the database
@@ -1036,7 +1119,7 @@ mod tests {
             tws_host: "127.0.0.1".to_string(),
             tws_port: "7497".to_string(),
             settings_client_id: "9".to_string(),
-            settings_maintain_connection: "Always".to_string(),
+            settings_maintain_connection: MaintainConnection::Always.as_str().to_string(),
             time_flags: TimeFlags { convert_0dte_enabled: true, convert_0dte_pm: true, market_close_pm: true },
             convert_0dte_hour: "3".to_string(),
             convert_0dte_minute: "00".to_string(),
@@ -1048,7 +1131,7 @@ mod tests {
             log_directory: "test logs".to_string(),
             settings_cleanup_interval: "30".to_string(),
             settings_grid_font: "16".to_string(),
-            misc_flags: MiscFlags { settings_mobile_grid: true, estimate_spx_extended_hours: false, daily_backup_enabled: false },
+            misc_flags: MiscFlags { settings_mobile_grid: true, daily_backup_enabled: false },
             notification_email: "test-recipient".to_string(),
             notify_flags: NotifyFlags { notify_trade_opened_email: true, notify_trade_stopped_email: false, notify_trade_opened_webhook: false },
             notification_webhook_url: "https://example.com/hook".to_string(),
@@ -1057,7 +1140,7 @@ mod tests {
             smtp_port: "587".to_string(),
             smtp_username: "test-user".to_string(),
             smtp_password: "hunter2".to_string(),
-            long_strike_reuse: "Ignore".to_string(),
+            long_strike_reuse: LongStrikeReuse::Ignore.as_str().to_string(),
             convert_flags: ConvertFlags {
                 iron_fly_stop_split_enabled: true,
                 convert_short_to_vertical_enabled: false,
@@ -1264,5 +1347,19 @@ mod tests {
         }
         let trade: StoredTrade = serde_json::from_value(value).unwrap();
         assert_eq!((trade.exit_levels.clone(), trade.stop_limit_order_id, trade.remaining_qty()), (None, None, 4));
+    }
+
+    #[test]
+    fn the_setting_choices_read_back_what_they_write_and_an_unknown_text_keeps_the_old_default() {
+        for choice in MaintainConnection::ALL {
+            assert_eq!(MaintainConnection::parse(choice.as_str()), choice);
+        }
+        for choice in LongStrikeReuse::ALL {
+            assert_eq!(LongStrikeReuse::parse(choice.as_str()), choice);
+        }
+        assert_eq!(MaintainConnection::parse(""), MaintainConnection::Disabled);
+        assert_eq!(MaintainConnection::parse("Enabled"), MaintainConnection::Disabled, "rewritten on load, not here");
+        assert_eq!(LongStrikeReuse::parse(""), LongStrikeReuse::Ignore);
+        assert_eq!(LongStrikeReuse::parse("sell"), LongStrikeReuse::Ignore);
     }
 }

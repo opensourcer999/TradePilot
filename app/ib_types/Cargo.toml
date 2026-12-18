@@ -1,0 +1,12 @@
+[package]
+name = "ib_types"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license.workspace = true
+
+[dependencies]
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

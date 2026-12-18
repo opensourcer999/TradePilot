@@ -1,6 +1,7 @@
 //! The News screen: the newest economic news of the public feeds, US news leading, in a table (date, time, source, headline), as many
 //! as fit on the screen. A click on a headline opens the whole item below it.
 
+use super::engine::Engine;
 use super::{card_bg, muted_text, text_primary, white_card, App, Instant, RichText, ACCENT_BLUE, ORANGE_WARN};
 use crate::i18n::date_pattern_in;
 use crate::news::{self, NewsItem, Region};
@@ -108,15 +109,10 @@ fn strip_of(ui: &egui::Ui, rect: egui::Rect) -> egui::Rect {
 }
 
 impl App {
-    /// The countries whose news are loaded (Settings > News).
-    pub(super) fn news_regions(&self) -> Vec<Region> {
-        Region::ALL.into_iter().filter(|region| !self.settings.news_regions_off.iter().any(|key| key == region.label())).collect()
-    }
-
     /// Switches the news of `region` on or off: the items of a country switched off go at once, and the news are loaded anew
     /// (a load that is still running was started for the countries before).
     pub(super) fn set_news_region(&mut self, region: Region, on: bool) {
-        let off = &mut self.settings.news_regions_off;
+        let off = &mut self.engine.settings.news_regions_off;
         let was_on = !off.iter().any(|key| key == region.label());
         if on == was_on {
             return;
@@ -126,7 +122,7 @@ impl App {
         } else {
             off.push(region.label().to_string());
         }
-        let regions = self.news_regions();
+        let regions = self.engine.news_regions();
         self.news.items.retain(|item| regions.contains(&item.region));
         self.news.receiver = None;
         self.news.attempted = None;
@@ -136,8 +132,8 @@ impl App {
 
     /// Starts loading the feeds of the chosen countries (not in tests: they have no network). With none chosen nothing is loaded.
     fn start_news_load(&mut self) {
-        self.news.attempted = Some(self.clock.instant());
-        let regions = self.news_regions();
+        self.news.attempted = Some(self.engine.clock.instant());
+        let regions = self.engine.news_regions();
         if cfg!(test) || regions.is_empty() {
             return;
         }
@@ -159,7 +155,7 @@ impl App {
         if self.news.receiver.is_some() {
             return;
         }
-        let waited = self.news.attempted.map(|at| self.clock.instant().saturating_duration_since(at));
+        let waited = self.news.attempted.map(|at| self.engine.clock.instant().saturating_duration_since(at));
         if load_is_due(self.news.error.is_some(), waited) {
             self.start_news_load();
         }
@@ -249,7 +245,7 @@ impl App {
                         // The headline gets what the buttons leave and is cut off with "…": a long one would otherwise widen the
                         // bar, and with it the whole Dashboard, past the window.
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(newest.as_str()).color(muted_text())).truncate()).on_hover_text(newest.as_str());
+                            crate::widgets::truncated_label(ui, RichText::new(newest.as_str()).color(muted_text()), None);
                         });
                     });
                 });
@@ -278,7 +274,7 @@ impl App {
                 }
                 self.news.items = loaded.items;
                 self.news.failed_sources = loaded.failed_sources;
-                self.news.loaded = Some((self.clock.instant(), self.clock.local().with_timezone(&Local)));
+                self.news.loaded = Some((self.engine.clock.instant(), self.engine.clock.local().with_timezone(&Local)));
                 self.news.error = None;
                 self.news.receiver = None;
                 self.load_seen();
@@ -314,7 +310,7 @@ impl App {
         }
         self.news.page_frame = Some(frame);
         ui.horizontal(|ui| {
-            ui.heading(RichText::new(self.tr("Economic News", "Wirtschaftsnachrichten")).color(self.heading_color()));
+            ui.heading(RichText::new(self.tr("Economic News", "Wirtschaftsnachrichten")).color(self.engine.heading_color()));
             ui.add_space(10.0);
             let loading = self.news.receiver.is_some();
             if ui.add_enabled(!loading, crate::widgets::MetalButton::new(self.tr("Refresh", "Aktualisieren"))).clicked() {
@@ -326,7 +322,7 @@ impl App {
                 ui.label(RichText::new(format!("{} {}", self.tr("Updated", "Stand"), at.format("%H:%M:%S"))).small().color(muted_text()));
             }
         });
-        let regions = self.news_regions();
+        let regions = self.engine.news_regions();
         if regions.is_empty() {
             ui.label(
                 RichText::new(
@@ -376,7 +372,7 @@ impl App {
 
     /// The table: a header line and one line per item; the opened item shows its text and a link to the whole article below its line.
     fn news_table(&mut self, ui: &mut egui::Ui) {
-        let lang = self.settings.lang;
+        let lang = self.engine.settings.lang;
         let pattern = date_pattern_in(lang);
         let (date_title, time_title, headline_title) = (self.tr("Date", "Datum"), self.tr("Time", "Uhrzeit"), self.tr("Headline", "Meldung"));
         let region_title = self.tr("From", "Quelle");
@@ -512,6 +508,13 @@ impl App {
     }
 }
 
+impl Engine {
+    /// The countries whose news are loaded (Settings > News).
+    pub(super) fn news_regions(&self) -> Vec<Region> {
+        Region::ALL.into_iter().filter(|region| !self.settings.news_regions_off.iter().any(|key| key == region.label())).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,16 +595,16 @@ mod tests {
     #[test]
     fn a_country_switched_off_loses_its_news_at_once_and_the_news_are_loaded_anew() {
         let mut app = App::new(Some("test".to_string()), None);
-        assert_eq!(app.news_regions(), news::Region::ALL, "every country by default");
+        assert_eq!(app.engine.news_regions(), news::Region::ALL, "every country by default");
         app.news.items = vec![news::test_item(news::Region::Us, 1), news::test_item(news::Region::Uk, 2), news::test_item(news::Region::De, 3)];
-        app.news.attempted = Some(app.clock.instant());
+        app.news.attempted = Some(app.engine.clock.instant());
         app.set_news_region(news::Region::Uk, false);
-        assert_eq!(app.settings.news_regions_off, ["GB"]);
+        assert_eq!(app.engine.settings.news_regions_off, ["GB"]);
         assert_eq!(app.news.items.iter().map(|item| item.region).collect::<Vec<_>>(), [news::Region::Us, news::Region::De]);
         assert!(app.news.attempted.is_none(), "the next frame loads the news of the countries left");
-        assert_eq!(app.news_regions(), [news::Region::De, news::Region::Us]);
+        assert_eq!(app.engine.news_regions(), [news::Region::De, news::Region::Us]);
         app.set_news_region(news::Region::Uk, true);
-        assert_eq!(app.settings.news_regions_off, Vec::<String>::new());
+        assert_eq!(app.engine.settings.news_regions_off, Vec::<String>::new());
     }
 
     #[test]

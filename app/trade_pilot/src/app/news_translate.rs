@@ -119,7 +119,7 @@ fn spawn_worker(ctx: &egui::Context) -> (Sender<Job>, Receiver<Answer>) {
 impl App {
     /// The translation of `text` of an item from `region` into the language of the screens; `None` when none is needed or it is not there yet.
     pub(super) fn translated(&self, region: Region, text: &str) -> Option<String> {
-        let pair = news::language_pair(region, self.german())?;
+        let pair = news::language_pair(region, self.engine.german())?;
         self.news.translation.cache.as_ref()?.get(&key_of(pair, text)).cloned()
     }
 
@@ -140,14 +140,14 @@ impl App {
 
     /// Asks for the translation of `text` unless it is there, asked for already, or the service is paused after a failure.
     pub(super) fn want_translation(&mut self, ctx: &egui::Context, region: Region, text: &str) {
-        let Some(pair) = news::language_pair(region, self.german()) else { return };
+        let Some(pair) = news::language_pair(region, self.engine.german()) else { return };
         if text.trim().is_empty() {
             return;
         }
         let key = key_of(pair, text);
-        let now = self.clock.instant();
+        let now = self.engine.clock.instant();
         self.ensure_translation_cache();
-        let contact = self.settings.translation_contact_email.clone();
+        let contact = self.engine.settings.translation_contact_email.clone();
         let state = &mut self.news.translation;
         let known = state.cache.as_ref().is_some_and(|cache| cache.contains_key(&key));
         if known || state.queued.contains(&key) || state.paused_until.is_some_and(|until| now < until) {
@@ -195,7 +195,7 @@ impl App {
         if !answers.is_empty() {
             self.ensure_translation_cache();
         }
-        let now = self.clock.instant();
+        let now = self.engine.clock.instant();
         let mut failures: Vec<String> = Vec::new();
         let mut added = false;
         let state = &mut self.news.translation;
@@ -230,7 +230,7 @@ impl App {
 
     /// Writes the cache to its file; of the language on the screen only what is in the news now is kept, so the file does not grow.
     fn save_translations(&mut self) {
-        let to_german = self.german();
+        let to_german = self.engine.german();
         let keep: HashSet<String> = self
             .news
             .items
@@ -256,7 +256,7 @@ mod tests {
 
     fn german_app() -> App {
         let mut app = App::new(Some("test".to_string()), None);
-        app.settings.lang = Lang::De;
+        app.engine.settings.lang = Lang::De;
         app
     }
 
@@ -350,7 +350,7 @@ mod tests {
         sender.send((key_of("en|de", "Two"), Outcome::Done("Zwei".to_string()))).unwrap();
         sender.send((key_of("en|de", "Three"), Outcome::Skipped)).unwrap();
         app.poll_translations();
-        assert!(app.log_lines.iter().any(|l| l.contains("translation failed: no network")), "{:?}", app.log_lines);
+        assert!(app.engine.log_book.lines.iter().any(|l| l.contains("translation failed: no network")), "{:?}", app.engine.log_book.lines);
         assert_eq!(app.translated(Region::Us, "Two").as_deref(), Some("Zwei"));
         assert_eq!(app.news.translation.error, None, "cleared by the success after it");
         assert!(app.news.translation.queued.is_empty(), "the skipped job is no longer waiting, so it can be asked for again");
@@ -365,7 +365,11 @@ mod tests {
         app.want_translation(&ctx, Region::Us, "Lost");
         drop(answers_to(&mut app));
         app.poll_translations();
-        assert!(app.log_lines.iter().any(|l| l.contains("WARNING: News: the translation worker stopped - 1 request(s)")), "{:?}", app.log_lines);
+        assert!(
+            app.engine.log_book.lines.iter().any(|l| l.contains("WARNING: News: the translation worker stopped - 1 request(s)")),
+            "{:?}",
+            app.engine.log_book.lines
+        );
         assert!(app.news.translation.queued.is_empty() && app.news.translation.results.is_none());
         // A job cannot be handed over: the same.
         let mut app = german_app();
@@ -373,7 +377,7 @@ mod tests {
         drop(gone);
         app.news.translation.jobs = Some(jobs);
         app.want_translation(&ctx, Region::Us, "Not sent");
-        assert!(app.log_lines.iter().any(|l| l.contains("the translation worker stopped")), "{:?}", app.log_lines);
+        assert!(app.engine.log_book.lines.iter().any(|l| l.contains("the translation worker stopped")), "{:?}", app.engine.log_book.lines);
         assert!(app.news.translation.queued.is_empty() && app.news.translation.jobs.is_none());
     }
 

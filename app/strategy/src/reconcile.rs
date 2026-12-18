@@ -3,9 +3,8 @@
 //! executions seen. Pure logic - no `App`, no connection, no log: `App::reconcile_open_orders`
 //! carries the decision out. It can be tested on its own, with plain data.
 
-use crate::pricing::dec;
 use crate::records::{StoredExecution, StoredTrade};
-use broker::Position;
+use ib_types::Position;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -87,7 +86,7 @@ fn fills_value<'a>(executions: impl Iterator<Item = &'a StoredExecution>) -> Opt
             continue;
         }
         seen.push(e.exec_id.as_str());
-        let (qty, price) = (dec(e.quantity)?, dec(e.price)?);
+        let (qty, price) = (e.quantity, e.price);
         let amount = price.checked_mul(qty)?;
         let value = if e.side == "SLD" { amount } else { -amount };
         match legs.iter_mut().find(|(con_id, _, _)| *con_id == e.con_id) {
@@ -164,14 +163,14 @@ pub fn untracked_closing_fill(trade: &StoredTrade, executions: &[StoredExecution
 /// smaller when the trade grows by late fills. `None` when the trade is not open, a stop adjustment is under way, no stop of the trade
 /// has been reported, or the stop covers every contract.
 #[must_use]
-pub fn stop_coverage<S: std::hash::BuildHasher>(trade: &StoredTrade, remaining: &HashMap<i32, f64, S>) -> Option<(u32, u32)> {
+pub fn stop_coverage<S: std::hash::BuildHasher>(trade: &StoredTrade, remaining: &HashMap<i32, Decimal, S>) -> Option<(u32, u32)> {
     if !trade.is_open() || trade.adjustments.as_ref().is_some_and(|a| a.replace_pending) {
         return None;
     }
     // The stop and the stop limit of one trade are alternatives (one cancels the other): the bigger of the two is what is covered.
     let reported = [trade.stop_order_id, trade.stop_limit_order_id].into_iter().flatten().filter_map(|id| remaining.get(&id).copied());
-    let covered = reported.fold(None, |best: Option<f64>, quantity| Some(best.map_or(quantity, |best| best.max(quantity))))?;
-    let covered = covered.round().to_u32()?;
+    let covered = reported.max()?;
+    let covered = covered.round_dp_with_strategy(0, rust_decimal::RoundingStrategy::MidpointAwayFromZero).to_u32()?;
     let held = trade.remaining_qty();
     (covered < held).then_some((covered, held))
 }
@@ -181,6 +180,7 @@ mod tests {
     use super::*;
     use crate::records::{ExitLevels, StopAdjustments};
     use crate::test_days::expiry;
+    use crate::test_support::d;
 
     /// An open put spread with stop #11 and profit target #12.
     fn trade() -> StoredTrade {
@@ -206,10 +206,10 @@ mod tests {
             sec_type: "OPT".into(),
             expiry: String::new(),
             right: "P".into(),
-            strike: 6650.0,
+            strike: d("6650.0"),
             side: "BOT".into(),
-            quantity: 1.0,
-            price: 0.9,
+            quantity: rust_decimal::Decimal::from(1),
+            price: d("0.9"),
         }
     }
 
@@ -221,16 +221,20 @@ mod tests {
     #[test]
     fn a_stop_that_covers_fewer_contracts_than_the_trade_holds_is_reported() {
         let held = StoredTrade { qty: 5, ..trade() };
-        let working = |quantity: f64| HashMap::from([(11, quantity), (12, 5.0)]);
-        assert_eq!(stop_coverage(&held, &working(4.0)), Some((4, 5)), "the stop was placed for 4 of the 5 contracts");
-        assert_eq!(stop_coverage(&held, &working(5.0)), None, "it covers all");
+        let working = |quantity: i64| HashMap::from([(11, Decimal::from(quantity)), (12, Decimal::from(5))]);
+        assert_eq!(stop_coverage(&held, &working(4)), Some((4, 5)), "the stop was placed for 4 of the 5 contracts");
+        assert_eq!(stop_coverage(&held, &working(5)), None, "it covers all");
         assert_eq!(stop_coverage(&held, &HashMap::new()), None, "no state of the stop is known: nothing to say");
         let limit_too = StoredTrade { stop_limit_order_id: Some(13), ..held.clone() };
-        assert_eq!(stop_coverage(&limit_too, &HashMap::from([(11, 4.0), (13, 5.0)])), None, "the bigger of stop and stop limit counts");
+        assert_eq!(
+            stop_coverage(&limit_too, &HashMap::from([(11, Decimal::from(4)), (13, Decimal::from(5))])),
+            None,
+            "the bigger of stop and stop limit counts"
+        );
         let over = StoredTrade { status: "Expired".to_string(), ..held.clone() };
-        assert_eq!(stop_coverage(&over, &working(1.0)), None, "a trade that is over has nothing to cover");
+        assert_eq!(stop_coverage(&over, &working(1)), None, "a trade that is over has nothing to cover");
         let replacing = waiting_for_cancel(held);
-        assert_eq!(stop_coverage(&replacing, &working(1.0)), None, "while the stop is replaced the figure is not final");
+        assert_eq!(stop_coverage(&replacing, &working(1)), None, "while the stop is replaced the figure is not final");
     }
     #[test]
     fn a_trade_whose_exit_orders_all_work_needs_nothing() {
@@ -304,8 +308,8 @@ mod tests {
             exec_id: id.into(),
             con_id,
             side: side.into(),
-            quantity: qty,
-            price,
+            quantity: crate::pricing::dec(qty).unwrap(),
+            price: crate::pricing::dec(price).unwrap(),
             ..fill_of(order_id)
         };
         // A credit spread bought back for 0.20: the short leg bought at 0.30, the long leg sold at 0.10.
@@ -344,17 +348,17 @@ mod tests {
         .unwrap()
     }
 
-    fn position(account: &str, con_id: i32, quantity: f64) -> Position {
+    fn position(account: &str, con_id: i32, quantity: i64) -> Position {
         Position {
             account: account.into(),
             contract_id: con_id.to_string(),
             symbol: "SPX".into(),
             security_type: "OPT".into(),
             expiry: expiry(14),
-            strike: 0.0,
+            strike: d("0.0"),
             right: "P".into(),
-            multiplier: Some(100.0),
-            quantity,
+            multiplier: Some(d("100.0")),
+            quantity: Decimal::from(quantity),
             average_cost: None,
         }
     }
@@ -362,12 +366,12 @@ mod tests {
     #[test]
     fn a_position_still_held_in_either_leg_means_the_trade_is_not_gone() {
         let t = imported_trade();
-        assert!(!position_gone(&t, &[position("DU1", 1, -1.0), position("DU1", 2, 1.0)]), "both legs still held");
-        assert!(!position_gone(&t, &[position("DU1", 1, -1.0)]), "the short alone still held");
-        assert!(!position_gone(&t, &[position("DU1", 2, 1.0)]), "the long alone still held");
-        assert!(position_gone(&t, &[position("DU2", 1, -1.0)]), "a position under another account does not cover this trade's account");
+        assert!(!position_gone(&t, &[position("DU1", 1, -1), position("DU1", 2, 1)]), "both legs still held");
+        assert!(!position_gone(&t, &[position("DU1", 1, -1)]), "the short alone still held");
+        assert!(!position_gone(&t, &[position("DU1", 2, 1)]), "the long alone still held");
+        assert!(position_gone(&t, &[position("DU2", 1, -1)]), "a position under another account does not cover this trade's account");
         assert!(position_gone(&t, &[]), "neither leg has a position left");
-        assert!(position_gone(&t, &[position("DU1", 99, 1.0)]), "a position of another contract says nothing about these legs");
+        assert!(position_gone(&t, &[position("DU1", 99, 1)]), "a position of another contract says nothing about these legs");
         let closed = StoredTrade { status: "Closed".into(), ..imported_trade() };
         assert!(!position_gone(&closed, &[]), "a trade that is not open has nothing to be gone");
     }
@@ -378,8 +382,8 @@ mod tests {
             exec_id: id.into(),
             con_id,
             side: side.into(),
-            quantity: 1.0,
-            price,
+            quantity: rust_decimal::Decimal::from(1),
+            price: crate::pricing::dec(price).unwrap(),
             ..fill_of(order_id)
         };
         let t = imported_trade();

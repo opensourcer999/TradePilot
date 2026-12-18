@@ -4,15 +4,17 @@
 //! and the status handling cover them as well. Every order goes through `submit_order`.
 
 use super::alerts::is_order_failure;
+use super::engine::Engine;
 use super::{
-    fix_price, live_legs, mask_account, muted_text, order_is_final, trade_exit, App, Decimal, IbOrder, OrderHandling, RichText, StoredTrade, ToPrimitive,
-    ACCENT_BLUE, ORANGE_WARN,
+    fix_price, live_legs, mask_account, muted_text, trade_exit, App, Decimal, IbOrder, OrderHandling, RichText, StoredTrade, ToPrimitive, ACCENT_BLUE,
+    ORANGE_WARN, RED,
 };
+use broker::OrderState;
 use eframe::egui;
 
 /// A stop and target to attach, waiting for the user's confirmation.
 pub(super) struct PendingExits {
-    /// Index in `trades_stored` when the window was opened; the trade is found again by `key` (see `App::open_trade_of`).
+    /// Index in `trades_stored` when the window was opened; the trade is found again by `key` (see `Engine::open_trade_of`).
     pub index: usize,
     /// `StoredTrade::key` of the trade the window is for.
     pub key: String,
@@ -24,6 +26,8 @@ pub(super) struct PendingExits {
     pub stop_unit: Option<ExitUnit>,
     /// Whether the target is typed as a price or a percentage; `None` until the user chose.
     pub target_unit: Option<ExitUnit>,
+    /// "Delete" was clicked and waits for the confirmation: `true` for the stop, `false` for the profit target.
+    pub delete_asked: Option<bool>,
 }
 
 /// How a typed stop or target is meant.
@@ -66,7 +70,7 @@ pub(super) fn editable_exits(trade: &StoredTrade) -> (bool, bool) {
     (stop_mode(trade) != ExitMode::Locked, target_mode(trade) != ExitMode::Locked)
 }
 
-/// Why a stop or target is not offered in the window.
+/// Why a stop or target has no price field in the window.
 pub(super) fn locked_note(de: bool) -> &'static str {
     if de {
         "Stop-Limit und gestaffelte Ziele lassen sich hier nicht ändern: erst löschen, dann neu setzen."
@@ -150,13 +154,9 @@ pub(super) fn typed_stop(text: &str, unit: ExitUnit, price_open: Decimal) -> Opt
 impl App {
     /// "Stop / target": opens the window for the open trade at `index`.
     pub(super) fn request_exits(&mut self, index: usize) {
-        let Some(trade) = self.trades_stored.get(index).filter(|t| t.is_open()) else { return };
-        if self.position_gone(trade) {
-            self.block_exits("TWS reports no position left for it - use Mark Closed");
-            return;
-        }
-        if editable_exits(trade) == (false, false) {
-            self.block_exits(locked_note(false));
+        let Some(trade) = self.engine.trades_stored.get(index).filter(|t| t.is_open()) else { return };
+        if self.engine.position_gone(trade) {
+            self.engine.block_exits("TWS reports no position left for it - use Mark Closed");
             return;
         }
         let (stop_mode, target_mode) = (stop_mode(trade), target_mode(trade));
@@ -174,32 +174,25 @@ impl App {
         let unit = |text: &String| (!text.is_empty()).then_some(ExitUnit::Price);
         let (stop_unit, target_unit) = (unit(&stop), unit(&target));
         let key = trade.key();
-        self.exits_pending = Some(PendingExits { index, key, stop, target, stop_unit, target_unit });
+        self.exits_pending = Some(PendingExits { index, key, stop, target, stop_unit, target_unit, delete_asked: None });
         // What other API clients have working now: their orders on the trade's contracts hold back sending (`other_client_lock`).
-        self.request_all_open_orders(true);
-    }
-
-    fn block_exits(&mut self, reason: &str) {
-        self.log(&format!("Blocked stop/target: {reason}"));
-        self.show_notice(format!("{}: {reason}", self.tr("No stop/target placed", "Kein Stop/Ziel gesetzt")));
+        self.engine.request_all_open_orders(true);
     }
 
     /// The window: the price fields of what the trade is missing and what the market is now.
     pub(super) fn exits_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut pending) = self.exits_pending.take() else { return };
-        let Some((index, trade)) = self.open_trade_of(pending.index, &pending.key) else { return };
+        let Some((index, trade)) = self.engine.open_trade_of(pending.index, &pending.key) else { return };
         pending.index = index;
-        let de = self.german();
+        let de = self.engine.german();
         let (needs_stop, needs_target) = editable_exits(&trade);
+        let (no_stop, no_target) = missing_exits(&trade);
         let debit = trade.price_open < Decimal::ZERO;
         // A debit trade is sold: what closing it brings now; a credit trade: what closing it costs.
-        let now = if debit { self.closing_quotes(&trade).1 } else { self.closing_price(&trade) };
-        let blocked = self.order_block_note().map(str::to_string).or_else(|| self.other_client_lock(&trade, de));
-        let (mut send, mut cancel) = (false, false);
-        egui::Window::new(if de { "Stop / Ziel setzen oder ändern?" } else { "Attach or change a stop / target?" })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        let now = if debit { self.engine.closing_quotes(&trade).1 } else { self.engine.closing_price(&trade) };
+        let blocked = self.engine.order_block_note().map(str::to_string).or_else(|| self.engine.other_client_lock(&trade, de));
+        let (mut send, mut cancel, mut delete) = (false, false, None);
+        crate::widgets::centered_window(if de { "Stop / Ziel setzen, ändern oder löschen?" } else { "Attach, change or delete a stop / target?" })
             .show(ctx, |ui| {
                 egui::Grid::new("exits_grid").spacing([14.0, 6.0]).show(ui, |ui| {
                     let rows = [
@@ -222,30 +215,62 @@ impl App {
                         ui.label(RichText::new(value).strong());
                         ui.end_row();
                     }
-                    if needs_stop {
-                        ui.label(RichText::new("Stop").color(muted_text()));
-                        exit_field(ui, &mut pending.stop, &mut pending.stop_unit, trade.price_open, typed_stop, de);
-                        ui.end_row();
-                    }
-                    if needs_target {
-                        ui.label(RichText::new(if de { "Ziel" } else { "Target" }).color(muted_text()));
-                        exit_field(ui, &mut pending.target, &mut pending.target_unit, trade.price_open, typed_target, de);
+                    // A stop or target that cannot be re-priced here (stop-limit, staged targets) has no field, only "Delete".
+                    let exits = [
+                        (true, "Stop", needs_stop, !no_stop, &mut pending.stop, &mut pending.stop_unit, typed_stop as fn(&str, ExitUnit, Decimal) -> Option<Decimal>),
+                        (false, if de { "Ziel" } else { "Target" }, needs_target, !no_target, &mut pending.target, &mut pending.target_unit, typed_target),
+                    ];
+                    for (is_stop, label, editable, exists, text, unit, price_of) in exits {
+                        ui.label(RichText::new(label).color(muted_text()));
+                        ui.horizontal(|ui| {
+                            if editable {
+                                exit_field(ui, text, unit, trade.price_open, price_of, de);
+                            } else {
+                                ui.label(RichText::new(if de { "nur löschen" } else { "delete only" }).color(muted_text()).italics());
+                            }
+                            if exists && ui.add(crate::widgets::MetalButton::new(if de { "Löschen" } else { "Delete" })).clicked() {
+                                pending.delete_asked = Some(is_stop);
+                            }
+                        });
                         ui.end_row();
                     }
                 });
                 ui.add_space(8.0);
                 ui.label(match (debit, de) {
-                    (false, true) => "Die Orders schließen alle Legs, laufen als OCA-Gruppe (eine füllt, die andere wird storniert) und werden am Trade vermerkt. Leer lassen = nicht setzen. Ein vorhandener Stop/Ziel wird mit dem neuen Preis geändert. Wähle je Feld „Kurs“ (Schließkurs pro Kontrakt) oder „%“ (vom Kredit, bei 1,60 Kredit): Ziel 80 % = Schließen zu 0,32, Stop 300 % = 300 % Verlust, Stop bei 6,40.",
-                    (false, false) => "The orders close every leg and run as one OCA group (one fills, the other is cancelled); they are recorded on the trade. Leave a field empty to skip it. An existing stop/target is changed to the new price. Choose \"Price\" (price to close per contract) or \"%\" (of the credit, credit 1.60) for each field: a target of 80% closes at 0.32, a stop of 300% allows a loss of 300% and stops at 6.40.",
-                    (true, true) => "Debit-Trade: Stop und Ziel sind der Wert pro Kontrakt, zu dem die Position verkauft wird; der Stop liegt unter dem Erlös jetzt, das Ziel darüber. Die Orders schließen alle Legs, laufen als OCA-Gruppe und werden am Trade vermerkt. Leer lassen = nicht setzen. Wähle je Feld „Kurs“ oder „%“ (vom Debit, bei 2,00 bezahlt): Stop 50 % = 50 % Verlust, Stop bei 1,00; Ziel 50 % = 50 % Gewinn, Ziel bei 3,00.",
-                    (true, false) => "Debit trade: stop and target are the value per contract the position is sold at; the stop lies below what closing brings now, the target above. The orders close every leg, run as one OCA group and are recorded on the trade. Leave a field empty to skip it. Choose \"Price\" or \"%\" (of the debit, 2.00 paid) for each field: a stop of 50% allows a loss of 50% and stops at 1.00; a target of 50% is a gain of 50%, at 3.00.",
+                    (false, true) => "Die Orders schließen alle Legs, laufen als OCA-Gruppe (eine füllt, die andere wird storniert) und werden am Trade vermerkt. Leer lassen = nicht setzen. Ein vorhandener Stop/Ziel wird mit dem neuen Preis geändert, „Löschen“ storniert ihn. Wähle je Feld „Kurs“ (Schließkurs pro Kontrakt) oder „%“ (vom Kredit, bei 1,60 Kredit): Ziel 80 % = Schließen zu 0,32, Stop 300 % = 300 % Verlust, Stop bei 6,40.",
+                    (false, false) => "The orders close every leg and run as one OCA group (one fills, the other is cancelled); they are recorded on the trade. Leave a field empty to skip it. An existing stop/target is changed to the new price; \"Delete\" cancels it. Choose \"Price\" (price to close per contract) or \"%\" (of the credit, credit 1.60) for each field: a target of 80% closes at 0.32, a stop of 300% allows a loss of 300% and stops at 6.40.",
+                    (true, true) => "Debit-Trade: Stop und Ziel sind der Wert pro Kontrakt, zu dem die Position verkauft wird; der Stop liegt unter dem Erlös jetzt, das Ziel darüber. Die Orders schließen alle Legs, laufen als OCA-Gruppe und werden am Trade vermerkt. Leer lassen = nicht setzen, „Löschen“ storniert einen vorhandenen Stop/Ziel. Wähle je Feld „Kurs“ oder „%“ (vom Debit, bei 2,00 bezahlt): Stop 50 % = 50 % Verlust, Stop bei 1,00; Ziel 50 % = 50 % Gewinn, Ziel bei 3,00.",
+                    (true, false) => "Debit trade: stop and target are the value per contract the position is sold at; the stop lies below what closing brings now, the target above. The orders close every leg, run as one OCA group and are recorded on the trade. Leave a field empty to skip it; \"Delete\" cancels an existing stop/target. Choose \"Price\" or \"%\" (of the debit, 2.00 paid) for each field: a stop of 50% allows a loss of 50% and stops at 1.00; a target of 50% is a gain of 50%, at 3.00.",
                 });
                 if !needs_stop || !needs_target {
                     ui.label(RichText::new(locked_note(de)).small().color(muted_text()));
                 }
-                (send, cancel) = super::send_or_cancel(ui, de, if de { "Jetzt übertragen" } else { "Send now" }, blocked.as_deref());
+                if let Some(stop) = pending.delete_asked {
+                    // Without its stop the trade is no longer protected: asked once more before anything is cancelled.
+                    let (what, warning) = match (stop, de) {
+                        (true, true) => ("den Stop", " Der Trade hat dann keinen Stop."),
+                        (true, false) => ("the stop", " The trade then has no stop."),
+                        (false, true) => ("das Profit Target", ""),
+                        (false, false) => ("the profit target", ""),
+                    };
+                    ui.add_space(8.0);
+                    ui.colored_label(RED, if de { format!("{what} löschen?{warning}") } else { format!("Delete {what}?{warning}") });
+                    ui.horizontal(|ui| {
+                        if ui.add(crate::widgets::MetalButton::new(if de { "Ja, löschen" } else { "Yes, delete" })).clicked() {
+                            delete = Some(stop);
+                        }
+                        if ui.add(crate::widgets::MetalButton::new(if de { "Nein" } else { "No" })).clicked() {
+                            pending.delete_asked = None;
+                        }
+                    });
+                } else {
+                    (send, cancel) = super::send_or_cancel(ui, de, if de { "Jetzt übertragen" } else { "Send now" }, blocked.as_deref());
+                }
             });
-        if send {
+        if let Some(stop) = delete {
+            self.engine.delete_exit_orders(pending.index, stop);
+            self.trade_edit_done();
+        } else if send {
             self.exits_pending = Some(pending);
             self.confirm_exits();
         } else if cancel {
@@ -258,10 +283,10 @@ impl App {
     /// "Send now": checks the prices against the market, then places the stop and the target.
     pub(super) fn confirm_exits(&mut self) {
         let Some(mut pending) = self.exits_pending.take() else { return };
-        let Some((index, trade)) = self.open_trade_of(pending.index, &pending.key) else { return };
+        let Some((index, trade)) = self.engine.open_trade_of(pending.index, &pending.key) else { return };
         pending.index = index;
-        if self.position_gone(&trade) {
-            self.block_exits("TWS reports no position left for it - use Mark Closed");
+        if self.engine.position_gone(&trade) {
+            self.engine.block_exits("TWS reports no position left for it - use Mark Closed");
             return;
         }
         let (stop_editable, target_editable) = editable_exits(&trade);
@@ -269,21 +294,22 @@ impl App {
         let unit_missing =
             |editable: bool, text: &str, unit: Option<ExitUnit>| editable && !text.trim().is_empty() && !text.trim().ends_with('%') && unit.is_none();
         if unit_missing(stop_editable, &pending.stop, pending.stop_unit) || unit_missing(target_editable, &pending.target, pending.target_unit) {
-            self.block_exits("choose whether the value is a price or a percentage (\"Price\" or \"%\" next to the field)");
+            self.engine.block_exits("choose whether the value is a price or a percentage (\"Price\" or \"%\" next to the field)");
             self.exits_pending = Some(pending);
             return;
         }
         let stop = stop_editable.then(|| typed_stop(&pending.stop, pending.stop_unit.unwrap_or(ExitUnit::Price), trade.price_open)).flatten();
         let target = target_editable.then(|| typed_target(&pending.target, pending.target_unit.unwrap_or(ExitUnit::Price), trade.price_open)).flatten();
         if stop.is_none() && target.is_none() {
-            self.block_exits("enter a price above 0 for the stop or the target, or a percentage of the entry price (e.g. a stop of 300%, a target of 80%)");
+            self.engine
+                .block_exits("enter a price above 0 for the stop or the target, or a percentage of the entry price (e.g. a stop of 300%, a target of 80%)");
             return;
         }
         let debit = trade.price_open < Decimal::ZERO;
         // A stop far above anything the trade can cost to close (or, for a debit, be worth) is a percentage typed as a price.
         let paid = trade.price_open.abs();
         if let Some(stop) = stop.filter(|stop| paid.checked_mul(Decimal::from(STOP_PRICE_LIMIT)).is_some_and(|limit| limit > Decimal::ZERO && *stop > limit)) {
-            self.block_exits(&format!(
+            self.engine.block_exits(&format!(
                 "a stop at {} is more than {STOP_PRICE_LIMIT} times the opening price {} - was it meant as a percentage?",
                 stop.normalize(),
                 trade.price_open.normalize()
@@ -292,18 +318,22 @@ impl App {
             return;
         }
         // What the market says now, before the prices go on the wire: a credit trade's cost to close, a debit trade's proceeds.
-        let now = if debit { self.closing_quotes(&trade).1 } else { live_legs(&trade, &self.chains).and_then(|legs| legs.current_ask(&trade.trade_type)) };
+        let now = if debit {
+            self.engine.closing_quotes(&trade).1
+        } else {
+            live_legs(&trade, &self.engine.chains).and_then(|legs| legs.current_ask(&trade.trade_type))
+        };
         let legs = trade_exit::close_legs(&trade);
         let Some(contract) = trade_exit::exit_contract(&trade, &legs) else {
-            self.block_exits("the closing order cannot be built (legs missing - a trade from before V0.97?)");
+            self.engine.block_exits("the closing order cannot be built (legs missing - a trade from before V0.97?)");
             return;
         };
-        let (true, Some(first_id)) = (self.tws_cmd_sender.is_some(), self.next_order_id) else {
-            self.block_exits("not connected to TWS");
+        let (true, Some(first_id)) = (self.engine.tws_cmd_sender.is_some(), self.engine.next_order_id) else {
+            self.engine.block_exits("not connected to TWS");
             return;
         };
-        if let Some(reason) = self.other_client_lock(&trade, false) {
-            self.block_exits(&reason);
+        if let Some(reason) = self.engine.other_client_lock(&trade, false) {
+            self.engine.block_exits(&reason);
             self.exits_pending = Some(pending);
             return;
         }
@@ -313,14 +343,14 @@ impl App {
             Some(price) => fix_price(trade_exit::typed_exit_on_wire(trade.price_open, leg_count, price), &trade.symbol, leg_count).map(Some).ok_or(()),
         };
         let (Ok(stop), Ok(target)) = (on_grid(stop), on_grid(target)) else {
-            self.block_exits("a price cannot be put on the exchange's price grid");
+            self.engine.block_exits("a price cannot be put on the exchange's price grid");
             return;
         };
         // A price that is the one on record once it is on the grid changes nothing and is left out.
         let stop = stop.filter(|p| Some(*p) != trade.stop_now());
         let target = target.filter(|p| Some(*p) != trade.target_now());
         if stop.is_none() && target.is_none() {
-            self.block_exits("the prices are the ones on record (on the exchange's price grid) - nothing to change");
+            self.engine.block_exits("the prices are the ones on record (on the exchange's price grid) - nothing to change");
             return;
         }
         // A stop that is passed already or a target that is reached already would trigger at once. A debit trade is sold: its stop lies
@@ -333,17 +363,117 @@ impl App {
             };
             let what = if debit { "brings" } else { "costs" };
             if stop_passed {
-                self.block_exits(&format!("the stop is passed already (the trade {what} {} to close now)", now.normalize()));
+                self.engine.block_exits(&format!("the stop is passed already (the trade {what} {} to close now)", now.normalize()));
                 return;
             }
             if target_reached {
-                self.block_exits(&format!("the target is reached already (the trade {what} {} to close now) - it would fill at once", now.normalize()));
+                self.engine.block_exits(&format!("the target is reached already (the trade {what} {} to close now) - it would fill at once", now.normalize()));
                 return;
             }
         }
-        self.place_attached_exits(pending.index, &trade, contract, stop, target, first_id, legs.as_slice());
+        self.engine.place_attached_exits(pending.index, &trade, contract, stop, target, first_id, legs.as_slice());
+        self.take_trade_edited();
+    }
+}
+
+/// One value of the window: the field, the choice "Price" or "%" (none chosen at first for an empty field), and the price a
+/// percentage stands for - or the request to choose the unit.
+fn exit_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    unit: &mut Option<ExitUnit>,
+    price_open: Decimal,
+    price_of: fn(&str, ExitUnit, Decimal) -> Option<Decimal>,
+    de: bool,
+) {
+    ui.horizontal(|ui| {
+        crate::widgets::metal_field(ui, egui::TextEdit::singleline(text).desired_width(80.0));
+        // A `%` typed after the number chooses the unit as well.
+        if text.trim().ends_with('%') {
+            *unit = Some(ExitUnit::Percent);
+        }
+        let options = [(if de { "Kurs" } else { "Price" }, ACCENT_BLUE), ("%", ACCENT_BLUE)];
+        let selected = match unit {
+            Some(ExitUnit::Price) => 0,
+            Some(ExitUnit::Percent) => 1,
+            None => usize::MAX,
+        };
+        if let (Some(index), _) = crate::widgets::segmented(ui, &options, selected, 44.0) {
+            *unit = Some(if index == 0 { ExitUnit::Price } else { ExitUnit::Percent });
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        match *unit {
+            None => {
+                ui.label(RichText::new(if de { "Kurs oder % wählen" } else { "choose price or %" }).color(ORANGE_WARN));
+            }
+            Some(ExitUnit::Percent) => {
+                let shown = price_of(text, ExitUnit::Percent, price_open)
+                    .map_or_else(|| (if de { "ungültig" } else { "not valid" }).to_string(), |price| format!("= {}", price.round_dp(2).normalize()));
+                ui.label(RichText::new(shown).color(muted_text()));
+            }
+            Some(ExitUnit::Price) => {}
+        }
+    });
+}
+
+/// The log line of a stop or target sent from the window: a new order, or the change of a working one from `old` to `price`.
+fn exit_order_line(kind: &str, id: i32, old: Option<Decimal>, price: f64, quantity: f64, label: &str) -> String {
+    match old {
+        Some(old) => format!("Modify {kind} ClientOrderID: {id} Price: {} -> {price} Qty: {quantity} ({label})", old.normalize()),
+        None => format!("Place {kind} ClientOrderID: {id} Price: {price} Qty: {quantity} (attached to {label})"),
+    }
+}
+
+impl Engine {
+    fn block_exits(&mut self, reason: &str) {
+        self.log(&format!("Blocked stop/target: {reason}"));
+        self.show_notice(format!("{}: {reason}", self.tr("No stop/target placed", "Kein Stop/Ziel gesetzt")));
     }
 
+    /// The status of an order: a change sent from the window takes effect on the trade once TWS reports the order as
+    /// working again. An order that ended instead was not changed; the status handling of the exit orders deals with it.
+    pub(super) fn on_exit_change_status(&mut self, order_id: i32, status: &OrderState) {
+        let confirmed = matches!(status, OrderState::Submitted | OrderState::PreSubmitted);
+        if !confirmed && !status.is_final() {
+            return;
+        }
+        let Some(price) = self.watch.exit_changes.remove(&order_id) else { return };
+        if !confirmed {
+            self.log(&format!("WARNING: the change of order {order_id} to {price} was not made: the order is {status}"));
+            return;
+        }
+        let found = self.trades_stored.iter().position(|t| t.is_open() && (t.stop_order_id == Some(order_id) || t.profit_order_id == Some(order_id)));
+        let Some((index, trade)) = found.and_then(|index| self.trades_stored.get(index).cloned().map(|trade| (index, trade))) else {
+            self.log(&format!("WARNING: TWS confirmed the change of order {order_id} to {price}, but no open trade has that order any more"));
+            return;
+        };
+        let label = trade.label();
+        let mut updated = trade.clone();
+        if trade.stop_order_id == Some(order_id) {
+            updated.set_stop(Some(price));
+        } else {
+            updated.profit_price = Some(price);
+        }
+        self.log(&format!("Order {order_id} of {label} changed to {price}, confirmed by TWS"));
+        self.save_trade(index, updated);
+    }
+
+    /// TWS refused a change sent from the window: the order keeps its old price, if it still works at all.
+    pub(super) fn on_exit_change_error(&mut self, order_id: i32, code: i32, message: &str) {
+        if !is_order_failure(code) {
+            return;
+        }
+        let Some(price) = self.watch.exit_changes.remove(&order_id) else { return };
+        self.log(&format!(
+            "WARNING: TWS refused the change of order {order_id} to {price} (TWS {code}: {message}) - the order keeps its old price if it is still working: check it in TWS"
+        ));
+        self.show_notice(format!("{}: TWS {code}: {message}", self.tr("Change not made", "Änderung nicht übernommen")));
+    }
+}
+
+impl Engine {
     /// Sends the orders. A new order is recorded on the trade once it was handed to TWS; a changed one keeps its old price on
     /// record until TWS confirms the change (`on_exit_change_status`).
     #[allow(clippy::too_many_arguments)]
@@ -431,97 +561,7 @@ impl App {
             return;
         }
         self.save_trade(index, updated);
-        self.instant.template_status = Some(format!("{label}: {}", self.tr("stop/target sent to TWS", "Stop/Ziel an die TWS gesendet")));
-        self.trade_edit_done();
-    }
-
-    /// The status of an order: a change sent from the window takes effect on the trade once TWS reports the order as
-    /// working again. An order that ended instead was not changed; the status handling of the exit orders deals with it.
-    pub(super) fn on_exit_change_status(&mut self, order_id: i32, status: &str) {
-        let confirmed = matches!(status, "Submitted" | "PreSubmitted");
-        if !confirmed && !order_is_final(status) {
-            return;
-        }
-        let Some(price) = self.watch.exit_changes.remove(&order_id) else { return };
-        if !confirmed {
-            self.log(&format!("WARNING: the change of order {order_id} to {price} was not made: the order is {status}"));
-            return;
-        }
-        let found = self.trades_stored.iter().position(|t| t.is_open() && (t.stop_order_id == Some(order_id) || t.profit_order_id == Some(order_id)));
-        let Some((index, trade)) = found.and_then(|index| self.trades_stored.get(index).cloned().map(|trade| (index, trade))) else {
-            self.log(&format!("WARNING: TWS confirmed the change of order {order_id} to {price}, but no open trade has that order any more"));
-            return;
-        };
-        let label = trade.label();
-        let mut updated = trade.clone();
-        if trade.stop_order_id == Some(order_id) {
-            updated.set_stop(Some(price));
-        } else {
-            updated.profit_price = Some(price);
-        }
-        self.log(&format!("Order {order_id} of {label} changed to {price}, confirmed by TWS"));
-        self.save_trade(index, updated);
-    }
-
-    /// TWS refused a change sent from the window: the order keeps its old price, if it still works at all.
-    pub(super) fn on_exit_change_error(&mut self, order_id: i32, code: i32, message: &str) {
-        if !is_order_failure(code) {
-            return;
-        }
-        let Some(price) = self.watch.exit_changes.remove(&order_id) else { return };
-        self.log(&format!(
-            "WARNING: TWS refused the change of order {order_id} to {price} (TWS {code}: {message}) - the order keeps its old price if it is still working: check it in TWS"
-        ));
-        self.show_notice(format!("{}: TWS {code}: {message}", self.tr("Change not made", "Änderung nicht übernommen")));
-    }
-}
-
-/// One value of the window: the field, the choice "Price" or "%" (none chosen at first for an empty field), and the price a
-/// percentage stands for - or the request to choose the unit.
-fn exit_field(
-    ui: &mut egui::Ui,
-    text: &mut String,
-    unit: &mut Option<ExitUnit>,
-    price_open: Decimal,
-    price_of: fn(&str, ExitUnit, Decimal) -> Option<Decimal>,
-    de: bool,
-) {
-    ui.horizontal(|ui| {
-        crate::widgets::metal_field(ui, egui::TextEdit::singleline(text).desired_width(80.0));
-        // A `%` typed after the number chooses the unit as well.
-        if text.trim().ends_with('%') {
-            *unit = Some(ExitUnit::Percent);
-        }
-        let options = [(if de { "Kurs" } else { "Price" }, ACCENT_BLUE), ("%", ACCENT_BLUE)];
-        let selected = match unit {
-            Some(ExitUnit::Price) => 0,
-            Some(ExitUnit::Percent) => 1,
-            None => usize::MAX,
-        };
-        if let (Some(index), _) = crate::widgets::segmented(ui, &options, selected, 44.0) {
-            *unit = Some(if index == 0 { ExitUnit::Price } else { ExitUnit::Percent });
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        match *unit {
-            None => {
-                ui.label(RichText::new(if de { "Kurs oder % wählen" } else { "choose price or %" }).color(ORANGE_WARN));
-            }
-            Some(ExitUnit::Percent) => {
-                let shown = price_of(text, ExitUnit::Percent, price_open)
-                    .map_or_else(|| (if de { "ungültig" } else { "not valid" }).to_string(), |price| format!("= {}", price.round_dp(2).normalize()));
-                ui.label(RichText::new(shown).color(muted_text()));
-            }
-            Some(ExitUnit::Price) => {}
-        }
-    });
-}
-
-/// The log line of a stop or target sent from the window: a new order, or the change of a working one from `old` to `price`.
-fn exit_order_line(kind: &str, id: i32, old: Option<Decimal>, price: f64, quantity: f64, label: &str) -> String {
-    match old {
-        Some(old) => format!("Modify {kind} ClientOrderID: {id} Price: {} -> {price} Qty: {quantity} ({label})", old.normalize()),
-        None => format!("Place {kind} ClientOrderID: {id} Price: {price} Qty: {quantity} (attached to {label})"),
+        self.template_status = Some(format!("{label}: {}", self.tr("stop/target sent to TWS", "Stop/Ziel an die TWS gesendet")));
+        self.trade_edited = true;
     }
 }

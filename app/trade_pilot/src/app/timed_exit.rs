@@ -5,6 +5,7 @@
 //! (condition) and a closing trigger end in the same timed exit. The window is five minutes from the exit time: a close that has
 //! not been placed by then is given up and reported. The order is the one of a manual close (`place_close_order`).
 
+use super::engine::Engine;
 use super::{mask_account, App, Decimal, Duration, StoredTrade};
 use crate::storage::AlertKind;
 use crate::trade_mail;
@@ -22,7 +23,89 @@ const RETRY: Duration = Duration::from_secs(5);
 /// How often the limit of a working limit close is moved a step towards the market.
 const STEP_EVERY: Duration = Duration::from_secs(3);
 
-impl App {
+impl App {}
+
+/// The price in the middle between the ask and the bid; the ask when there is no bid.
+fn mid_price(ask: Decimal, bid: Option<Decimal>) -> Decimal {
+    bid.and_then(|bid| ask.checked_add(bid)).map_or(ask, |sum| sum / Decimal::TWO)
+}
+
+/// The size of one step of a progressive close: 0.05, for the ETFs SPY and QQQ 0.01.
+fn step_unit(symbol: &str) -> Decimal {
+    if matches!(symbol, "SPY" | "QQQ") {
+        Decimal::new(1, 2)
+    } else {
+        Decimal::new(5, 2)
+    }
+}
+
+/// The limit after step number `step` (1 for the first): from `price` by one unit for each of the first three steps, then by two, three,
+/// four units ... Upwards when the close pays (`up`), else downwards; never beyond `far`, the quote on the other side (the ask when going
+/// up, the bid when going down).
+fn next_limit(price: Decimal, step: u32, unit: Decimal, up: bool, far: Decimal) -> Decimal {
+    let units = if step <= 3 { 1 } else { step.saturating_sub(2) };
+    let change = unit.checked_mul(Decimal::from(units)).unwrap_or(unit);
+    if up {
+        price.checked_add(change).map_or(far, |next| next.min(far))
+    } else {
+        price.checked_sub(change).map_or(far, |next| next.max(far))
+    }
+}
+
+impl App {}
+
+impl Engine {
+    /// Forgets the timed exit of the trade at `index`: it has run out or cannot be read.
+    fn drop_timed_exit(&mut self, index: usize) {
+        if let Some(mut trade) = self.trades_stored.get(index).cloned() {
+            trade.timed_exit = None;
+            self.save_trade(index, trade);
+        }
+    }
+
+    /// The profit target of an open trade whose cancel time has come is taken out of TWS: its working orders are cancelled
+    /// (the stop stays). `now` is New York time.
+    pub(super) fn check_profit_target_cancels(&mut self, now: NaiveDateTime) {
+        for index in 0..self.trades_stored.len() {
+            let Some(trade) = self.trades_stored.get(index).cloned().filter(StoredTrade::is_open) else { continue };
+            let Some(at) = trade.profit_cancel.as_deref().and_then(|text| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").ok()) else {
+                if trade.profit_cancel.is_some() {
+                    self.drop_profit_cancel(index);
+                }
+                continue;
+            };
+            if now < at || !self.market_is_open() {
+                continue;
+            }
+            let ids = super::attach::working_target_ids(&trade);
+            if ids.is_empty() {
+                // Nothing working yet or any more: a marker that is a while old has nothing left to do.
+                if now - at >= chrono::Duration::minutes(2) {
+                    self.drop_profit_cancel(index);
+                }
+                continue;
+            }
+            // TWS cancels the stop with the target (one OCA group): it is placed again (`delete_exit_orders`), which needs new
+            // orders to be allowed - until then the target stays.
+            if self.exit_change_waits(&trade.label(), "the cancel of the expired profit target") {
+                continue;
+            }
+            self.log(&format!("Cancel expired profit target of {}: orders {ids:?}", trade.label()));
+            self.delete_exit_orders(index, false);
+            self.drop_profit_cancel(index);
+        }
+    }
+
+    /// Forgets the profit-target cancel time of the trade at `index`.
+    fn drop_profit_cancel(&mut self, index: usize) {
+        if let Some(mut trade) = self.trades_stored.get(index).cloned() {
+            trade.profit_cancel = None;
+            self.save_trade(index, trade);
+        }
+    }
+}
+
+impl Engine {
     /// One look at the open trades that have a timed exit; `now` is New York time.
     pub(super) fn check_timed_exits(&mut self, now: NaiveDateTime) {
         if !self.trades_stored.iter().any(|t| t.is_open() && t.timed_exit.is_some()) {
@@ -56,14 +139,6 @@ impl App {
         }
     }
 
-    /// Forgets the timed exit of the trade at `index`: it has run out or cannot be read.
-    fn drop_timed_exit(&mut self, index: usize) {
-        if let Some(mut trade) = self.trades_stored.get(index).cloned() {
-            trade.timed_exit = None;
-            self.save_trade(index, trade);
-        }
-    }
-
     /// The close of a trade whose exit time has come, `late` after it: waits for a close order on its way, moves its limit a step
     /// towards the market, replaces a limit order that did not fill, or places the order.
     fn timed_exit_step(&mut self, index: usize, trade: &StoredTrade, exit: &crate::storage::TimedExit, late: chrono::Duration) {
@@ -71,6 +146,11 @@ impl App {
         if let Some(close_id) = trade.close_order_id {
             let waited_too_long = self.watch.timed_limit_sent.get(&close_id).is_some_and(|sent| now.saturating_duration_since(*sent) >= LIMIT_WAIT);
             if waited_too_long && !self.watch.timed_market.contains(&trade.key()) {
+                // The close order is in the trade's OCA group: its cancel ends the stop and target too, and the market order
+                // that would follow cannot go out while new orders are blocked.
+                if self.exit_change_waits(&trade.label(), "replacing the timed exit's limit close by a market order") {
+                    return;
+                }
                 self.log(&format!("Timed exit of {}: the limit order {close_id} did not fill - cancelling it, a market order follows", trade.label()));
                 self.watch.timed_market.insert(trade.key());
                 let _logged = self.submit_cancel(close_id);
@@ -128,82 +208,10 @@ impl App {
     }
 }
 
-/// The price in the middle between the ask and the bid; the ask when there is no bid.
-fn mid_price(ask: Decimal, bid: Option<Decimal>) -> Decimal {
-    bid.and_then(|bid| ask.checked_add(bid)).map_or(ask, |sum| sum / Decimal::TWO)
-}
-
-/// The size of one step of a progressive close: 0.05, for the ETFs SPY and QQQ 0.01.
-fn step_unit(symbol: &str) -> Decimal {
-    if matches!(symbol, "SPY" | "QQQ") {
-        Decimal::new(1, 2)
-    } else {
-        Decimal::new(5, 2)
-    }
-}
-
-/// The limit after step number `step` (1 for the first): from `price` by one unit for each of the first three steps, then by two, three,
-/// four units ... Upwards when the close pays (`up`), else downwards; never beyond `far`, the quote on the other side (the ask when going
-/// up, the bid when going down).
-fn next_limit(price: Decimal, step: u32, unit: Decimal, up: bool, far: Decimal) -> Decimal {
-    let units = if step <= 3 { 1 } else { step.saturating_sub(2) };
-    let change = unit.checked_mul(Decimal::from(units)).unwrap_or(unit);
-    if up {
-        price.checked_add(change).map_or(far, |next| next.min(far))
-    } else {
-        price.checked_sub(change).map_or(far, |next| next.max(far))
-    }
-}
-
-impl App {
-    /// The profit target of an open trade whose cancel time has come is taken out of TWS: its working orders are cancelled
-    /// (the stop stays). `now` is New York time.
-    pub(super) fn check_profit_target_cancels(&mut self, now: NaiveDateTime) {
-        for index in 0..self.trades_stored.len() {
-            let Some(trade) = self.trades_stored.get(index).cloned().filter(StoredTrade::is_open) else { continue };
-            let Some(at) = trade.profit_cancel.as_deref().and_then(|text| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M").ok()) else {
-                if trade.profit_cancel.is_some() {
-                    self.drop_profit_cancel(index);
-                }
-                continue;
-            };
-            if now < at || !self.market_is_open() {
-                continue;
-            }
-            let ids = super::attach::working_target_ids(&trade);
-            if ids.is_empty() {
-                // Nothing working yet or any more: a marker that is a while old has nothing left to do.
-                if now - at >= chrono::Duration::minutes(2) {
-                    self.drop_profit_cancel(index);
-                }
-                continue;
-            }
-            self.log(&format!("Cancel expired profit target of {}: orders {ids:?}", trade.label()));
-            for id in ids {
-                if self.submit_cancel(id).is_ok() {
-                    self.watch.user_cancelled.insert(id);
-                }
-            }
-            self.drop_profit_cancel(index);
-        }
-    }
-
-    /// Forgets the profit-target cancel time of the trade at `index`.
-    fn drop_profit_cancel(&mut self, index: usize) {
-        if let Some(mut trade) = self.trades_stored.get(index).cloned() {
-            trade.profit_cancel = None;
-            self.save_trade(index, trade);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn d(text: &str) -> Decimal {
-        text.parse().unwrap()
-    }
+    use crate::test_support::d;
 
     #[test]
     fn the_limit_moves_by_one_unit_for_three_steps_then_by_two_three_four_units() {

@@ -4,11 +4,10 @@
 //! sends no exit order of its own for that trade. And the trade such positions become when the person takes them over
 //! (`import_trade`). Pure logic: the positions, orders and trades come in as arguments.
 
-use crate::pricing::dec;
 use crate::records::{StoredExecution, StoredTrade};
 use crate::trade_entry::Action;
 use crate::trade_exit::close_legs;
-use broker::{OpenOrderInfo, Position};
+use ib_types::{OpenOrderInfo, Position};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::HashMap;
@@ -55,14 +54,14 @@ pub fn import_trade(positions: &[Position], chosen: &[UnmanagedPosition], order_
     if legs.iter().any(|(p, _)| p.symbol != first.symbol) {
         return Err(ImportRefusal::Symbols);
     }
-    let multiplier = first.multiplier.and_then(dec).filter(|m| *m > Decimal::ZERO).ok_or(ImportRefusal::Multiplier)?;
-    if legs.iter().any(|(p, _)| p.multiplier.and_then(dec) != Some(multiplier)) {
+    let multiplier = first.multiplier.filter(|m| *m > Decimal::ZERO).ok_or(ImportRefusal::Multiplier)?;
+    if legs.iter().any(|(p, _)| p.multiplier != Some(multiplier)) {
         return Err(ImportRefusal::Multiplier);
     }
     let mut fills = Vec::with_capacity(legs.len());
     for (position, quantity) in &legs {
-        let cost = position.average_cost.and_then(dec).ok_or(ImportRefusal::AverageCost)?;
-        let price = cost.checked_div(multiplier).and_then(|p| p.to_f64()).ok_or(ImportRefusal::AverageCost)?;
+        let cost = position.average_cost.ok_or(ImportRefusal::AverageCost)?;
+        let price = cost.checked_div(multiplier).ok_or(ImportRefusal::AverageCost)?;
         fills.push(StoredExecution {
             exec_id: format!("import-{}", position.contract_id.trim()),
             time: time.to_string(),
@@ -76,7 +75,7 @@ pub fn import_trade(positions: &[Position], chosen: &[UnmanagedPosition], order_
             right: position.right.clone(),
             strike: position.strike,
             side: if quantity.is_sign_negative() { "SLD" } else { "BOT" }.to_string(),
-            quantity: quantity.abs().to_f64().ok_or(ImportRefusal::NotATrade)?,
+            quantity: quantity.abs(),
             price,
         });
     }
@@ -122,7 +121,7 @@ pub fn unmanaged_positions(positions: &[Position], trades: &[StoredTrade]) -> Op
     let held = held_by_trades(trades)?;
     let mut found = Vec::new();
     for (index, position) in positions.iter().enumerate().filter(|(_, p)| p.security_type == "OPT") {
-        let quantity = dec(position.quantity)?;
+        let quantity = position.quantity;
         if quantity.is_zero() {
             continue;
         }
@@ -163,19 +162,20 @@ mod tests {
     use super::*;
     use crate::records::{CustomLegStored, ExitLevels, StoredLeg};
     use crate::test_days::expiry;
+    use crate::test_support::d;
 
-    fn option(account: &str, con_id: i32, quantity: f64) -> Position {
+    fn option(account: &str, con_id: i32, quantity: i64) -> Position {
         Position {
             account: account.into(),
             contract_id: con_id.to_string(),
             symbol: "SPX".into(),
             security_type: "OPT".into(),
             expiry: expiry(32),
-            strike: 6650.0,
+            strike: d("6650.0"),
             right: "P".into(),
-            multiplier: Some(100.0),
-            quantity,
-            average_cost: Some(120.0),
+            multiplier: Some(d("100.0")),
+            quantity: Decimal::from(quantity),
+            average_cost: Some(d("120.0")),
         }
     }
 
@@ -198,39 +198,39 @@ mod tests {
 
     #[test]
     fn positions_a_trade_holds_in_full_are_managed() {
-        let positions = [option("DU1", 1, -2.0), option("DU1", 2, 2.0)];
+        let positions = [option("DU1", 1, -2), option("DU1", 2, 2)];
         assert_eq!(unmanaged_positions(&positions, &[put_spread(2)]), Some(vec![]));
     }
 
     #[test]
     fn a_position_without_a_trade_is_unmanaged() {
-        let positions = [option("DU1", 7, -3.0)];
+        let positions = [option("DU1", 7, -3)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[put_spread(2)]).unwrap()), vec![(0, Decimal::from(-3))]);
     }
 
     #[test]
     fn contracts_beyond_what_the_trades_hold_are_unmanaged() {
-        let positions = [option("DU1", 1, -5.0), option("DU1", 2, 2.0)];
+        let positions = [option("DU1", 1, -5), option("DU1", 2, 2)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[put_spread(2)]).unwrap()), vec![(0, Decimal::from(-3))]);
     }
 
     #[test]
     fn a_trade_that_holds_more_than_tws_leaves_nothing_but_the_other_side_is_unmanaged() {
-        let positions = [option("DU1", 1, -1.0), option("DU1", 2, -1.0)];
+        let positions = [option("DU1", 1, -1), option("DU1", 2, -1)];
         let found = quantities(&unmanaged_positions(&positions, &[put_spread(2)]).unwrap());
         assert_eq!(found, vec![(1, Decimal::NEGATIVE_ONE)], "the short of contract 2 is no trade's, the missing part of contract 1 is no position");
     }
 
     #[test]
     fn a_trade_of_another_account_does_not_hold_the_position() {
-        let positions = [option("DU2", 1, -2.0)];
+        let positions = [option("DU2", 1, -2)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[put_spread(2)]).unwrap()), vec![(0, Decimal::from(-2))]);
     }
 
     #[test]
     fn closed_trades_hold_nothing() {
         let closed = StoredTrade { status: "Closed".into(), ..put_spread(2) };
-        let positions = [option("DU1", 1, -2.0)];
+        let positions = [option("DU1", 1, -2)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[closed]).unwrap()), vec![(0, Decimal::from(-2))]);
     }
 
@@ -238,14 +238,14 @@ mod tests {
     fn contracts_closed_by_profit_levels_are_no_longer_held_by_the_trade() {
         let mut trade = put_spread(3);
         trade.exit_levels = Some(ExitLevels { level: 1, closed: vec![(2, "0.1".into())], ..ExitLevels::default() });
-        let positions = [option("DU1", 1, -3.0), option("DU1", 2, 1.0)];
+        let positions = [option("DU1", 1, -3), option("DU1", 2, 1)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[trade]).unwrap()), vec![(0, Decimal::from(-2))]);
     }
 
     #[test]
     fn the_ratio_of_a_leg_counts() {
         let trade = StoredTrade { put_ratio: 2, ..put_spread(1) };
-        let positions = [option("DU1", 1, -2.0), option("DU1", 2, 2.0)];
+        let positions = [option("DU1", 1, -2), option("DU1", 2, 2)];
         assert_eq!(unmanaged_positions(&positions, &[trade]), Some(vec![]));
     }
 
@@ -254,22 +254,21 @@ mod tests {
         let leg = |con_id: i32, ratio: i32| CustomLegStored { con_id, right: "P".into(), strike: "6650".into(), expiry: expiry(32), ratio };
         let trade =
             StoredTrade { trade_type: "Custom".into(), short_put: None, long_put: None, custom_legs: Some(vec![leg(1, -1), leg(2, 2)]), ..put_spread(2) };
-        let positions = [option("DU1", 1, -2.0), option("DU1", 2, 5.0)];
+        let positions = [option("DU1", 1, -2), option("DU1", 2, 5)];
         assert_eq!(quantities(&unmanaged_positions(&positions, &[trade]).unwrap()), vec![(1, Decimal::ONE)]);
     }
 
     #[test]
     fn stocks_and_closed_positions_are_left_out() {
-        let stock = Position { security_type: "STK".into(), ..option("DU1", 9, 100.0) };
-        let positions = [stock, option("DU1", 8, 0.0)];
+        let stock = Position { security_type: "STK".into(), ..option("DU1", 9, 100) };
+        let positions = [stock, option("DU1", 8, 0)];
         assert_eq!(unmanaged_positions(&positions, &[]), Some(vec![]));
     }
 
     #[test]
-    fn an_unreadable_contract_id_is_left_out_and_an_unreadable_quantity_gives_nothing() {
-        let bad_id = Position { contract_id: "x".into(), ..option("DU1", 1, -1.0) };
+    fn an_unreadable_contract_id_is_left_out() {
+        let bad_id = Position { contract_id: "x".into(), ..option("DU1", 1, -1) };
         assert_eq!(unmanaged_positions(&[bad_id], &[]), Some(vec![]));
-        assert_eq!(unmanaged_positions(&[option("DU1", 1, f64::NAN)], &[]), None);
     }
 
     /// A working order of another client, as TWS reported one entered by hand (client 0, order id 0, its perm id).
@@ -280,20 +279,20 @@ mod tests {
             symbol: "SPX".into(),
             sec_type: sec_type.into(),
             expiry: String::new(),
-            strike: 0.0,
+            strike: Decimal::ZERO,
             right: String::new(),
             action: "BUY".into(),
-            total_quantity: 1.0,
+            total_quantity: Decimal::ONE,
             order_type: "STP".into(),
             limit_price: None,
-            aux_price: Some(5.0),
+            aux_price: Some(Decimal::new(5, 0)),
             tif: "GTC".into(),
             oca_group: String::new(),
             account: "DU1".into(),
             order_ref: String::new(),
             client_id: 0,
             perm_id: 622_296_617,
-            combo_legs: legs.map(|legs| legs.into_iter().map(|(con_id, action)| broker::OpenOrderLeg { con_id, ratio: 1, action: action.into() }).collect()),
+            combo_legs: legs.map(|legs| legs.into_iter().map(|(con_id, action)| ib_types::OpenOrderLeg { con_id, ratio: 1, action: action.into() }).collect()),
             trail_stop_price: None,
         }
     }
@@ -334,8 +333,8 @@ mod tests {
 
     /// A short put 6650 at an average cost of 120 (1.20 a contract) and a long put 6640 at 50, two contracts each.
     fn put_spread_positions() -> Vec<Position> {
-        let short = Position { strike: 6650.0, average_cost: Some(120.0), ..option("DU1", 1, -2.0) };
-        let long = Position { strike: 6640.0, average_cost: Some(50.0), ..option("DU1", 2, 2.0) };
+        let short = Position { strike: d("6650.0"), average_cost: Some(d("120.0")), ..option("DU1", 1, -2) };
+        let long = Position { strike: d("6640.0"), average_cost: Some(d("50.0")), ..option("DU1", 2, 2) };
         vec![short, long]
     }
 
@@ -353,7 +352,7 @@ mod tests {
     #[test]
     fn the_multiplier_of_the_positions_is_the_trades() {
         // As TWS reported a DAX option: an average cost of 685.70 at a multiplier of 5 is 137.14 a contract.
-        let dax = Position { symbol: "DAX".into(), strike: 24100.0, multiplier: Some(5.0), average_cost: Some(685.7), ..option("DU1", 7, 1.0) };
+        let dax = Position { symbol: "DAX".into(), strike: d("24100.0"), multiplier: Some(d("5.0")), average_cost: Some(d("685.7")), ..option("DU1", 7, 1) };
         let trade = import_trade(&[dax], &chosen(&[(0, 1)]), -2, "20261127 10:15:00").unwrap();
         assert_eq!((trade.trade_type.as_str(), trade.multiplier, trade.price_open), ("LongPut", 5, Decimal::new(-13714, 2)));
     }
@@ -375,7 +374,7 @@ mod tests {
         other[1].symbol = "RUT".into();
         assert_eq!(import_trade(&other, &chosen(&[(0, -2), (1, 2)]), -1, "20261127 10:15:00"), Err(ImportRefusal::Symbols));
         let mut other = positions.clone();
-        other[1].multiplier = Some(10.0);
+        other[1].multiplier = Some(d("10.0"));
         assert_eq!(import_trade(&other, &chosen(&[(0, -2), (1, 2)]), -1, "20261127 10:15:00"), Err(ImportRefusal::Multiplier));
         let mut other = positions.clone();
         other[0].multiplier = None;

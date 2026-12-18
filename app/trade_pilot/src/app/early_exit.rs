@@ -4,6 +4,7 @@
 //! not current, or for a trade that has a close order on its way. The values a rule can look at about the trade
 //! (`Trade_*`) are those of `condition::TradeValues`.
 
+use super::engine::Engine;
 use super::{custom_held, live_legs, stored_record, App, Duration, StoredTrade};
 use crate::condition::{evaluate, LegValues, Snapshot, TradeValues, Verdict};
 use crate::storage::TimedExit;
@@ -25,7 +26,9 @@ fn leg_values(leg: Option<&LiveLeg>) -> Option<LegValues> {
     Some(LegValues { strike: leg.strike, ask: quote.and_then(|quote| quote.ask), delta })
 }
 
-impl App {
+impl App {}
+
+impl Engine {
     /// What closing `trade` costs now (credit trades) and what it brings now (debit trades); a custom trade is valued by its own legs.
     pub(super) fn closing_quotes(&self, trade: &StoredTrade) -> (Option<Decimal>, Option<Decimal>) {
         if let Some(held) = custom_held(trade, &self.chains) {
@@ -121,7 +124,7 @@ impl App {
             if template.exit_condition_id <= 0 || due {
                 continue;
             }
-            let Some(condition) = self.conditions.list.iter().find(|c| i64::from(c.id) == i64::from(template.exit_condition_id)).cloned() else {
+            let Some(condition) = self.conditions.iter().find(|c| i64::from(c.id) == i64::from(template.exit_condition_id)).cloned() else {
                 continue;
             };
             let snapshot = self.trade_snapshot(&trade);

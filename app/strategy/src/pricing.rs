@@ -112,6 +112,7 @@ pub fn fix_price(price: Decimal, symbol: &str, legs: usize) -> Option<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::d;
 
     #[test]
     fn a_typed_decimal_takes_a_point_or_a_comma() {
@@ -122,10 +123,6 @@ mod tests {
         assert_eq!(parse_decimal("-2,5"), Some(d("-2.5")));
         assert_eq!(parse_decimal(""), None);
         assert_eq!(parse_decimal("abc"), None);
-    }
-
-    fn d(s: &str) -> Decimal {
-        Decimal::from_str(s).unwrap()
     }
 
     fn fixed(price: &str, symbol: &str, legs: usize) -> String {

@@ -111,6 +111,8 @@ fn start_api_session(stream: &mut TcpStream, server_version: u32, client_id: i32
 
     let startup_deadline = Instant::now() + Duration::from_secs(10);
     let next_order_id: i32;
+    // What TWS sends before `nextValidId` (its order list, prices, ...) is handled once the session has started, never dropped.
+    let mut early: Vec<Vec<String>> = Vec::new();
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err("Disconnected by user".into());
@@ -138,10 +140,13 @@ fn start_api_session(stream: &mut TcpStream, server_version: u32, client_id: i32
             Some(id) if id.parse::<i32>() == Ok(IN_MANAGED_ACCOUNTS) => {
                 let _ = sender.send(TwsEvent::ManagedAccounts(parse_managed_accounts(&message_fields)));
             }
-            _ => {}
+            _ => early.push(message_fields),
         }
     }
     let _ = sender.send(TwsEvent::NextOrderId(next_order_id));
+    for message_fields in early {
+        handle_incoming_message(&message_fields, server_version_num, client_id, sender)?;
+    }
     Ok(())
 }
 
@@ -258,6 +263,34 @@ fn log_raw_option_computation_once(tick_type: Option<i32>, fields: &[String], se
     }
 }
 
+/// Whether `field` has the form of an IB account number (U, DU or DF and at least five digits).
+fn looks_like_account(field: &str) -> bool {
+    let digits = field.strip_prefix("DU").or_else(|| field.strip_prefix("DF")).or_else(|| field.strip_prefix('U'));
+    digits.is_some_and(|digits| digits.len() >= 5 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// All fields of a message joined by "|", every account number among them masked (`mask_account`).
+pub(crate) fn masked_fields(fields: &[String]) -> String {
+    fields.iter().map(|field| if looks_like_account(field.trim()) { mask_account(field.trim()) } else { field.clone() }).collect::<Vec<_>>().join("|")
+}
+
+/// A message of TWS that the app could not read (`kind`) goes to the log with all its fields: no answer of TWS is dropped
+/// without a trace.
+fn log_not_read(kind: &str, fields: &[String], sender: &mpsc::Sender<TwsEvent>) {
+    let _ = sender.send(TwsEvent::Log(format!("TWS: {kind} message not read, fields: {}", masked_fields(fields))));
+}
+
+/// Sends the event read from a message of TWS, or, when nothing could be read (`None`), writes the message to the log
+/// (`log_not_read`).
+fn send_or_log(kind: &str, event: Option<TwsEvent>, fields: &[String], sender: &mpsc::Sender<TwsEvent>) {
+    match event {
+        Some(event) => {
+            let _ = sender.send(event);
+        }
+        None => log_not_read(kind, fields, sender),
+    }
+}
+
 /// The first `read` fields joined by "|", the account (the field at `account`) masked wherever it stands (`mask_account`): TWS also
 /// writes it into other fields, the share allocation of an `openOrder` say.
 pub(crate) fn masked_head(fields: &[String], read: usize, account: usize) -> String {
@@ -303,21 +336,24 @@ pub(crate) fn handle_incoming_message(
             }
         }
         Some("63") => {
-            if let Some((account, tag, value, currency)) = parse_account_summary(message_fields)? {
-                let _ = sender.send(TwsEvent::AccountSummary { account, tag, value, currency });
-            }
+            send_or_log(
+                "account summary (unknown request id)",
+                parse_account_summary(message_fields)?.map(|(account, tag, value, currency)| TwsEvent::AccountSummary { account, tag, value, currency }),
+                message_fields,
+                sender,
+            );
         }
         Some("64") => {
             let request_id =
                 message_fields.get(2).and_then(|id| id.parse::<i32>().ok()).ok_or_else(|| "Malformed TWS account summary end message".to_string())?;
             if request_id == IB_ACCOUNT_SUMMARY_REQUEST_ID {
                 let _ = sender.send(TwsEvent::AccountSummaryEnd);
+            } else {
+                log_not_read("account summary end (unknown request id)", message_fields, sender);
             }
         }
         Some("61") => {
-            if let Some(position) = parse_position(message_fields)? {
-                let _ = sender.send(TwsEvent::Position(position));
-            }
+            send_or_log("position", parse_position(message_fields)?.map(TwsEvent::Position), message_fields, sender);
         }
         Some("62") => {
             let _ = sender.send(TwsEvent::PositionsEnd);
@@ -340,35 +376,25 @@ pub(crate) fn handle_incoming_message(
         }
         // `currentTime`: 49, version, the time in seconds since 1970.
         Some(id) if id.parse::<i32>() == Ok(IN_CURRENT_TIME) => {
-            if let Some(time) = message_fields.get(2).and_then(|t| t.trim().parse::<i64>().ok()) {
-                let _ = sender.send(TwsEvent::CurrentTime(time));
-            }
+            send_or_log("currentTime", message_fields.get(2).and_then(|t| t.trim().parse::<i64>().ok()).map(TwsEvent::CurrentTime), message_fields, sender);
         }
         // The account values and times that come with the portfolio: the app takes its account figures from the account summary.
         Some(id) if matches!(id.parse::<i32>(), Ok(IN_ACCOUNT_VALUE | IN_ACCOUNT_UPDATE_TIME | IN_ACCOUNT_DOWNLOAD_END)) => {}
         Some(id) if id.parse::<i32>() == Ok(IN_TICK_PRICE) => {
-            if let Some(event) = parse_tick_price(message_fields) {
-                let _ = sender.send(event);
-            }
+            send_or_log("tickPrice", parse_tick_price(message_fields), message_fields, sender);
         }
         Some(id) if id.parse::<i32>() == Ok(IN_TICK_SIZE) => {
-            if let Some(event) = parse_tick_size(message_fields) {
-                let _ = sender.send(event);
-            }
+            send_or_log("tickSize", parse_tick_size(message_fields), message_fields, sender);
         }
         Some(id) if matches!(id.parse::<i32>(), Ok(IN_TICK_REQ_PARAMS | IN_MARKET_DATA_TYPE | IN_TICK_STRING | IN_TICK_GENERIC)) => {
-            if let Some(ticker_id) = parse_market_data_ack(message_fields) {
-                let _ = sender.send(TwsEvent::MarketDataAck { ticker_id });
-            }
+            send_or_log("market data", parse_market_data_ack(message_fields).map(|ticker_id| TwsEvent::MarketDataAck { ticker_id }), message_fields, sender);
         }
         Some(id) if id.parse::<i32>() == Ok(IN_MANAGED_ACCOUNTS) => {
             let _ = sender.send(TwsEvent::ManagedAccounts(parse_managed_accounts(message_fields)));
         }
         // The commission per execution: the app books it on the trades.
         Some(id) if id.parse::<i32>() == Ok(IN_COMMISSION_REPORT) => {
-            if let Some(event) = parse_commission_report(message_fields) {
-                let _ = sender.send(event);
-            }
+            send_or_log("commissionReport", parse_commission_report(message_fields), message_fields, sender);
         }
         _ => handle_order_and_chain_message(message_fields, server_version_num, own_client_id, sender),
     }
@@ -388,7 +414,7 @@ fn handle_order_and_chain_message(message_fields: &[String], server_version_num:
                 (Some(event), _) => {
                     let _ = sender.send(event);
                 }
-                (None, _) => {}
+                (None, _) => log_not_read("orderStatus", message_fields, sender),
             }
         }
         Some(id) if id.parse::<i32>() == Ok(IN_OPEN_ORDER) => match parse_open_order_id(message_fields, server_version_num) {
@@ -424,50 +450,53 @@ fn handle_order_and_chain_message(message_fields: &[String], server_version_num:
             let _ = sender.send(TwsEvent::ExecutionsEnd);
         }
         Some(id) if id.parse::<i32>() == Ok(IN_CONTRACT_DATA) => {
-            if let Some(data) = parse_contract_data(message_fields, server_version_num) {
-                let _ = sender.send(TwsEvent::ContractDetails(data));
-            }
+            send_or_log("contractDetails", parse_contract_data(message_fields, server_version_num).map(TwsEvent::ContractDetails), message_fields, sender);
         }
         Some(id) if id.parse::<i32>() == Ok(IN_TICK_OPTION_COMPUTATION) => {
             let parsed = parse_option_delta(message_fields, server_version_num);
             log_raw_option_computation_once(parsed.map(|(_, tick_type, _, _)| tick_type), message_fields, sender);
-            if let Some((ticker_id, tick_type, delta, implied_vol)) = parsed {
-                let _ = sender.send(TwsEvent::OptionDelta { ticker_id, tick_type, delta, implied_vol });
-            }
+            send_or_log(
+                "tickOptionComputation",
+                parsed.map(|(ticker_id, tick_type, delta, implied_vol)| TwsEvent::OptionDelta { ticker_id, tick_type, delta, implied_vol }),
+                message_fields,
+                sender,
+            );
         }
-        Some(id) if id.parse::<i32>() == Ok(IN_HISTORICAL_DATA) => {
-            for event in parse_historical_bars(message_fields).unwrap_or_default() {
-                let _ = sender.send(event);
+        Some(id) if id.parse::<i32>() == Ok(IN_HISTORICAL_DATA) => match parse_historical_bars(message_fields) {
+            Some(events) => {
+                for event in events {
+                    let _ = sender.send(event);
+                }
             }
-        }
+            None => log_not_read("historicalData", message_fields, sender),
+        },
         Some(id) if id.parse::<i32>() == Ok(IN_HISTORICAL_DATA_UPDATE) => {
-            if let Some(event) = parse_historical_update(message_fields) {
-                let _ = sender.send(event);
-            }
+            send_or_log("historicalDataUpdate", parse_historical_update(message_fields), message_fields, sender);
         }
         // The end of the daily bars: the bars themselves already arrived.
         Some(id) if id.parse::<i32>() == Ok(IN_HISTORICAL_DATA_END) => {}
         Some(id) if id.parse::<i32>() == Ok(IN_CONTRACT_DATA_END) => {
-            if let Some(req_id) = message_fields.get(2).and_then(|v| v.parse::<i32>().ok()) {
-                let _ = sender.send(TwsEvent::ContractDetailsEnd { req_id });
-            }
+            send_or_log(
+                "contractDetailsEnd",
+                message_fields.get(2).and_then(|v| v.parse::<i32>().ok()).map(|req_id| TwsEvent::ContractDetailsEnd { req_id }),
+                message_fields,
+                sender,
+            );
         }
         Some(id) if id.parse::<i32>() == Ok(IN_SECURITY_DEFINITION_OPTION_PARAMETER) => {
-            if let Some(event) = parse_security_definition_option_parameter(message_fields) {
-                let _ = sender.send(event);
-            }
+            send_or_log("securityDefinitionOptionParameter", parse_security_definition_option_parameter(message_fields), message_fields, sender);
         }
         Some(id) if id.parse::<i32>() == Ok(IN_SECURITY_DEFINITION_OPTION_PARAMETER_END) => {
-            if let Some(req_id) = message_fields.get(1).and_then(|v| v.parse::<i32>().ok()) {
-                let _ = sender.send(TwsEvent::OptionParamsEnd { req_id });
-            }
+            send_or_log(
+                "securityDefinitionOptionParameterEnd",
+                message_fields.get(1).and_then(|v| v.parse::<i32>().ok()).map(|req_id| TwsEvent::OptionParamsEnd { req_id }),
+                message_fields,
+                sender,
+            );
         }
-        // Previously silently dropped - any message type not explicitly matched above
-        // vanished with no trace, which made a real TWS response to one specific
-        // reqMktData request (that happened to be a message type this app doesn't
-        // otherwise care about) indistinguishable from TWS never answering at all.
+        // A message type the app does not know goes to the log with all its fields: an answer of TWS is never dropped unseen.
         _ => {
-            let _ = sender.send(TwsEvent::Log(format!("TWS: unhandled message type, fields: {}", message_fields.join("|"))));
+            let _ = sender.send(TwsEvent::Log(format!("TWS: unhandled message type, fields: {}", masked_fields(message_fields))));
         }
     }
 }
