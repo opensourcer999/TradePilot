@@ -28,7 +28,8 @@ jobs:
 
   macos:
     name: macOS build, test
-    runs-on: macos-latest
+    # An Intel image: GitHub's hosted macOS arm64 runners (macos-latest) are short of capacity and left the jobs unassigned.
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: app

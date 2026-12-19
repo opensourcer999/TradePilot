@@ -43,7 +43,9 @@ jobs:
 
   macos:
     name: macOS package
-    runs-on: macos-latest
+    # An Intel image: GitHub's hosted macOS arm64 runners (macos-latest) are short of capacity and left the jobs unassigned.
+    # The package is still a universal binary for Apple silicon and Intel (package.sh cross-builds both and joins them).
+    runs-on: macos-26-intel
     defaults:
       run:
         working-directory: app
